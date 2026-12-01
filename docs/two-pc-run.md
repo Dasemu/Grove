@@ -1,18 +1,18 @@
 # Real two-PC run
 
-First real run on two machines, 16/11/2026: `Dasemu-LT` (laptop, already running Grove) and
-`Dasemu-PC` (desktop, Fedora 44, KDE Plasma / Wayland, installed fresh from `development` at
-`e6030f7`). Real forges: Gitea `git.zenvairo.es` (SSH on port 2222) and github.com, both with
-`protocol = "ssh"`.
+First real run on two machines, 16/11/2026: `laptop` (already running Grove) and
+`desktop` (Fedora 44, KDE Plasma / Wayland, installed fresh from `development` at
+`e6030f7`). Real forges: a self-hosted Gitea (SSH on a non-standard port) and github.com, both
+with `protocol = "ssh"`.
 
 ## Result
 
-Passed. An uncommitted file in a private test repo on `Dasemu-PC` was snapshotted by the daemon
-and pushed as `refs/sync/Dasemu-PC/main` (snapshot commit on top of `main`, containing only the
-untracked file). On `Dasemu-LT`, after `grove import Darío <test repo>` and one daemon pass, the
-snapshot showed up as `refs/sync-remote/Dasemu-PC/main`. The other direction was already visible
-on real repos: `Academia-LMS` carries both `refs/sync/Dasemu-LT/feat/student-portal` and
-`refs/sync/Dasemu-PC/feat/student-portal`. The throwaway repo was deleted from Gitea afterwards.
+Passed. An uncommitted file in a private test repo on `desktop` was snapshotted by the daemon
+and pushed as `refs/sync/desktop/main` (snapshot commit on top of `main`, containing only the
+untracked file). On `laptop`, after `grove import <namespace> <test repo>` and one daemon pass, the
+snapshot showed up as `refs/sync-remote/desktop/main`. The other direction was already visible
+on real repos: a private repo carries both `refs/sync/laptop/<branch>` and
+`refs/sync/desktop/<branch>` for the same feature branch. The throwaway repo was deleted from Gitea afterwards.
 
 Notes:
 
@@ -24,7 +24,7 @@ Notes:
 ## Install on the second machine
 
 `cargo test` passed; `grove`, `groved` and `grove-gui` installed with `cargo install --root ~/.local`.
-`grove doctor` found both tokens (tea, gh). Migration of the existing `~/Hacking`:
+`grove doctor` found both tokens (tea, gh). Migration of the existing workspace root:
 
 - 14 plain clones migrated with `grove add`; 9 of them had a read-only Gitea pull mirror as
   `origin` and were switched to their GitHub source (the `e6030f7` fix), Grove itself included.

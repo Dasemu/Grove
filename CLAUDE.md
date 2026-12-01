@@ -31,7 +31,7 @@ user's branch or index.
 
 ## Workflow quirks
 - Remote: public GitHub `Dasemu/Grove` over SSH, CLI `gh`; PRs target `development` there.
-  `git.zenvairo.es/dasemu/Grove` is a read-only pull mirror of it (never push to it).
+  A self-hosted Gitea keeps a read-only pull mirror of it (never push to the mirror).
 - In zsh, aliases like `g`/`gg` shadow shell functions; use unusual function names in scripts.
 - Throwaway repos created on the real Gitea for tests must be deleted afterwards.
 

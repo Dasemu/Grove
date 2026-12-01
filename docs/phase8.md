@@ -16,7 +16,7 @@ organisation (`owners`), with a snapshot policy and an optional public route.
 grove provider add gitea --kind gitea --url https://git.example.com --protocol ssh
 grove provider add gh --kind github
 grove login gh                       # token on stdin (or picked up from `gh`/`tea`)
-grove group add work --primary gitea --mirror-to gh --owner Zenvairo --owner gh=zenvairo-gh
+grove group add work --primary gitea --mirror-to gh --owner acme --owner gh=acme-gh
 grove group add oss --primary gh --snapshots none
 grove group add work --primary gh --replace      # change an existing one
 grove group list ; grove provider list

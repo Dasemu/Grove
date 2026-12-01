@@ -16,7 +16,7 @@ Scripts: `spikes/forgejo-up.sh` (throwaway Forgejo 11 via Podman), `spikes/snaps
 
 Conclusion: **no fallback needed** for Forgejo. Section 7.1 design holds.
 
-## Real instance (git.zenvairo.es, Gitea 1.25.4, 2026-11-16)
+## Real instance (self-hosted Gitea 1.25.4, 2026-11-16)
 Throwaway private repo, since deleted. Force push of `refs/sync/desktop/main` accepted; `tea branches list` shows only `main`; a second clone fetched the ref and the tree held tracked and untracked files without the ignored one. Push-mirror behaviour was NOT tested on the real instance (no mirror target set up); verify it before relying on it. HTTPS auth works through `tea login helper` (SSH port 22 is unreachable from this machine).
 
 ## Caveats / pending
