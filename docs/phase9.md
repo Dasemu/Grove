@@ -68,6 +68,34 @@ and sets up mirrors. Additions:
 - The name "template" is used on purpose: `grove bootstrap` already means "clone every repo on a
   fresh machine".
 
+## Auto-clone of new remote repositories
+
+Every repo that appears on a namespace's forge must end up cloned at `<root>/<namespace>/<repo>`
+on every machine, without running `grove import`. This includes repos created outside Grove, for
+example in the forge's web UI. Today the daemon only discovers repos already on disk.
+
+- **Detection**: the daemon lists each namespace's remote repos on a timer
+  (`sync.remote_scan_s`, e.g. 300 s, plus "Scan now" in the GUI and `grove daemon scan`). It uses
+  the same owner and visibility routing as `grove import`, with ETags so an unchanged list costs
+  no rate limit on GitHub. No webhooks: a desktop has no public endpoint.
+- **Action**: a repo that is on the forge but not on disk is cloned into the bare layout with
+  the code `grove import` uses, which moves from the CLI crate into a library the daemon can call.
+  Pull mirrors are never cloned; their source is (existing rule). The clone is registered in the
+  config repo and reported in Activity and as a desktop notification.
+- **Switch**: `auto_clone` per namespace, with a global default under `[sync]`. The shipped
+  default is off, because a namespace pointing at a large organisation would otherwise clone
+  hundreds of repos on the first scan. With it on, the first scan clones everything missing, and
+  every later scan clones what is new.
+- **Skipped**: archived repos (configurable), forks (configurable), and names in
+  `auto_clone_exclude`.
+- **Removing a repo locally**: the next scan would clone it again. `grove forget <ns>/<repo>`
+  (and a GUI action) deletes the local copy after the usual safety checks and adds the repo to an
+  ignore list that lives in the config repo, so all machines respect it. A repo deleted or
+  archived on the forge goes to `Purged/` as today.
+- **Empty repos** (created on the web without a README) have no branch yet: the bare repo is
+  created with no worktree, and the worktree appears with the first pushed branch
+  (materialize already does this). To verify.
+
 ## Architecture
 
 - **`grove-providers` grows into a forge client**: normalised types (`Pull`, `Issue`, `Comment`,
@@ -94,6 +122,7 @@ and sets up mirrors. Additions:
 | | Content | Depends on |
 |---|---|---|
 | M0 | Daemon `reload`; Accounts screen | none |
+| M0.5 | Auto-clone of new remote repos (daemon, `grove forget`, ignore list) | M0 (reload) |
 | M1 | Read-only: Home, Repositories by activity, Namespace view, repo tabs Code / Commits / PRs / Issues / Actions (lists and details, diffs, logs) | M0 |
 | M2 | Write: comment, review, merge PR, create PR, create/close issue | M1 |
 | M3 | Local tab: stage, commit, push, new branch, open PR | M2 (create PR) |
@@ -119,3 +148,4 @@ real forges where possible.
    behaviour, or should a forge's native template generation be preferred when template and target
    are on the same forge (keeps the forge's "generated from" link, but no placeholders on GitHub)?
 3. Milestone order: M0 then M1 as proposed, or M4 (templates) earlier since it is mostly CLI?
+4. Auto-clone: shipped default off (opt-in per namespace) as proposed, or on?
