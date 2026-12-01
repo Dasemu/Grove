@@ -84,20 +84,20 @@ fn body(req: &str) -> serde_json::Value {
 #[test]
 fn gitea_connection_list_create_and_mirror() {
     let (url, rx) = mock(vec![
-        (200, r#"{"login":"dasemu"}"#),
+        (200, r#"{"login":"alice"}"#),
         (
             200,
-            r#"[{"name":"a","private":true,"clone_url":"u/a.git","default_branch":"main","owner":{"login":"dasemu"}}]"#,
+            r#"[{"name":"a","private":true,"clone_url":"u/a.git","default_branch":"main","owner":{"login":"alice"}}]"#,
         ),
         (200, "[]"),
         (
             201,
-            r#"{"name":"n","private":true,"clone_url":"u/n.git","default_branch":"main","owner":{"login":"dasemu"}}"#,
+            r#"{"name":"n","private":true,"clone_url":"u/n.git","default_branch":"main","owner":{"login":"alice"}}"#,
         ),
         (200, "{}"),
     ]);
     let g = Gitea::new(ProviderKind::Gitea, &url, "secret".into());
-    assert_eq!(g.test_connection().unwrap(), "dasemu");
+    assert_eq!(g.test_connection().unwrap(), "alice");
     let first = rx.recv().unwrap();
     assert!(first.starts_with("GET /api/v1/user "), "{first}");
     assert!(first.to_lowercase().contains("authorization: token secret"));
@@ -124,7 +124,7 @@ fn gitea_connection_list_create_and_mirror() {
     assert_eq!(body(&create)["private"], true);
 
     g.configure_mirror(
-        "dasemu",
+        "alice",
         "n",
         &MirrorSpec {
             remote_url: "https://github.com/x/n.git".into(),
@@ -137,7 +137,7 @@ fn gitea_connection_list_create_and_mirror() {
     .unwrap();
     let m = rx.recv().unwrap();
     assert!(
-        m.starts_with("POST /api/v1/repos/dasemu/n/push_mirrors "),
+        m.starts_with("POST /api/v1/repos/alice/n/push_mirrors "),
         "{m}"
     );
     assert_eq!(body(&m)["sync_on_commit"], true);

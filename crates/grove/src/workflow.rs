@@ -813,13 +813,13 @@ mod tests {
 
     #[test]
     fn remote_key_normalises_every_url_form() {
-        let want = Some("github.com/dasemu/synapse".to_string());
-        assert_eq!(remote_key("git@github.com:Dasemu/Synapse.git"), want);
-        assert_eq!(remote_key("https://github.com/Dasemu/Synapse.git"), want);
-        assert_eq!(remote_key("ssh://git@github.com/dasemu/synapse"), want);
+        let want = Some("github.com/alice/widget".to_string());
+        assert_eq!(remote_key("git@github.com:Alice/Widget.git"), want);
+        assert_eq!(remote_key("https://github.com/Alice/Widget.git"), want);
+        assert_eq!(remote_key("ssh://git@github.com/alice/widget"), want);
         assert_eq!(
-            remote_key("ssh://gitea@git.example.es:2222/dasemu/x.git").as_deref(),
-            Some("git.example.es/dasemu/x")
+            remote_key("ssh://gitea@git.example.es:2222/alice/x.git").as_deref(),
+            Some("git.example.es/alice/x")
         );
         assert_eq!(remote_key("nonsense"), None);
     }
@@ -829,9 +829,9 @@ mod tests {
         let _tmp = crate::test_tmp::TempDir::new("grove-local");
         let d = _tmp.path().to_path_buf();
         let _ = fs::remove_dir_all(&d);
-        // `synapse` (lowercase dir) whose origin is Dasemu/Synapse; `other` with a renamed origin.
+        // `widget` (lowercase dir) whose origin is Alice/Widget; `other` with a renamed origin.
         for (dir, origin) in [
-            ("synapse", "git@github.com:Dasemu/Synapse.git"),
+            ("widget", "git@github.com:Alice/Widget.git"),
             ("renamed", "git@github.com:me/old-name.git"),
         ] {
             let bare = d.join(dir).join(".bare");
@@ -849,8 +849,8 @@ mod tests {
         assert!(l.has(&r("me", "PlainRepo", false)) && l.is_plain(&r("me", "plainrepo", false)));
         assert!(l.has(&r("me", "notes", false)) && !l.is_plain(&r("me", "notes", false)));
         assert!(!l.has(&r("me", "emptydir", false)));
-        let mut syn = r("Dasemu", "Synapse", false);
-        syn.clone_url = "https://github.com/Dasemu/Synapse.git".into();
+        let mut syn = r("Alice", "Widget", false);
+        syn.clone_url = "https://github.com/Alice/Widget.git".into();
         assert!(l.has(&syn));
         // Different directory name, same origin.
         let mut moved = r("me", "new-name", false);
@@ -873,13 +873,13 @@ mod tests {
     fn registry_entries_pick_their_provider_by_host_in_any_url_form() {
         let cfg = two_provider_cfg();
         let id = |u: &str| provider_for_url(&cfg, u).map(|(i, _)| i.as_str());
-        assert_eq!(id("https://git.example.es/dasemu/x.git"), Some("gitea"));
+        assert_eq!(id("https://git.example.es/alice/x.git"), Some("gitea"));
         assert_eq!(
-            id("ssh://gitea@git.example.es:2222/dasemu/x.git"),
+            id("ssh://gitea@git.example.es:2222/alice/x.git"),
             Some("gitea")
         );
-        assert_eq!(id("git@github.com:Dasemu/Synapse.git"), Some("gh"));
-        assert_eq!(id("https://evil.example/dasemu/x.git"), None);
+        assert_eq!(id("git@github.com:Alice/Widget.git"), Some("gh"));
+        assert_eq!(id("https://evil.example/alice/x.git"), None);
     }
 
     #[test]
@@ -945,15 +945,15 @@ mod tests {
     fn select_filters_by_owner_and_visibility() {
         let all = || {
             vec![
-                r("dasemu", "priv", true),
-                r("Dasemu", "pub", false),
-                r("Zenvairo", "org", true),
+                r("alice", "priv", true),
+                r("Alice", "pub", false),
+                r("Acme", "org", true),
             ]
         };
         let names = |v: Vec<RemoteRepo>| v.into_iter().map(|r| r.name).collect::<Vec<_>>();
-        assert_eq!(names(select(all(), "dasemu", None)), ["priv", "pub"]);
-        assert_eq!(names(select(all(), "dasemu", Some(true))), ["priv"]);
-        assert_eq!(names(select(all(), "DASEMU", Some(false))), ["pub"]);
-        assert_eq!(names(select(all(), "zenvairo", None)), ["org"]);
+        assert_eq!(names(select(all(), "alice", None)), ["priv", "pub"]);
+        assert_eq!(names(select(all(), "alice", Some(true))), ["priv"]);
+        assert_eq!(names(select(all(), "ALICE", Some(false))), ["pub"]);
+        assert_eq!(names(select(all(), "acme", None)), ["org"]);
     }
 }
