@@ -11,6 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
           fetch-depth: 0
       - name: Bump version
         id: bump
@@ -36,6 +37,6 @@ jobs:
           if [ "${GITHUB_REF_NAME}" = main ]; then
             git fetch origin development
             git checkout -B development origin/development
-            git merge --no-edit origin/main
+            git merge --no-edit -m "chore: merge main into development [skip ci]" origin/main
             git push origin development
           fi
