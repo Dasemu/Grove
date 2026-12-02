@@ -2,11 +2,16 @@
 //!
 //! Providers only talk to the forge's REST API. Nothing here ever deletes a remote repository.
 
+pub mod forge;
 mod gitea;
 mod github;
 mod http;
+#[cfg(test)]
+#[path = "../../../test-support/tmp.rs"]
+mod test_tmp;
 pub mod token;
 pub mod url;
+pub mod workflow;
 
 pub use gitea::Gitea;
 pub use github::GitHub;
@@ -59,6 +64,8 @@ pub struct RemoteRepo {
     pub default_branch: String,
     /// Where the repo is mirrored from when it is a read-only pull mirror (pushes are refused).
     pub mirror_of: Option<String>,
+    pub archived: bool,
+    pub fork: bool,
 }
 
 impl RemoteRepo {

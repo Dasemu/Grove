@@ -19,6 +19,13 @@ pub struct GroupArgs {
     pub public_mirror_to: Vec<String>,
     pub snapshots: Option<SnapshotPolicy>,
     pub no_materialize: bool,
+    /// `None` keeps the current setting (or the global default for a new namespace).
+    pub auto_clone: Option<bool>,
+    /// Empty keeps the current list.
+    pub exclude: Vec<String>,
+    pub template: Option<String>,
+    pub default_branch: Option<String>,
+    pub branches: Vec<String>,
 }
 
 pub fn parse_kind(k: &str) -> Result<ProviderKind> {
@@ -78,15 +85,38 @@ pub fn add_group(cfg: &mut Config, a: GroupArgs, replace: bool) -> Result<()> {
     if public.is_none() && !a.public_mirror_to.is_empty() {
         bail!("--public-mirror-to needs --public-primary");
     }
+    let old = existing.map(|i| cfg.groups[i].clone());
+    let keep_vec = |new: Vec<String>, old: Option<&Vec<String>>| {
+        if new.is_empty() {
+            old.cloned().unwrap_or_default()
+        } else {
+            new
+        }
+    };
+    if let Some(b) = &a.default_branch
+        && !is_plain_name(b)
+    {
+        bail!("invalid branch name {b:?}");
+    }
     let g = Group {
         name: a.name,
         primary: a.primary,
         mirror_to: a.mirror_to,
-        layout: existing.map_or(Layout::BareWorktrees, |i| cfg.groups[i].layout),
+        layout: old.as_ref().map_or(Layout::BareWorktrees, |o| o.layout),
         auto_materialize: !a.no_materialize,
         snapshots: a.snapshots,
         owners,
         public,
+        auto_clone: a.auto_clone.or(old.as_ref().and_then(|o| o.auto_clone)),
+        auto_clone_exclude: keep_vec(a.exclude, old.as_ref().map(|o| &o.auto_clone_exclude)),
+        template: a
+            .template
+            .filter(|t| !t.is_empty())
+            .or(old.as_ref().and_then(|o| o.template.clone())),
+        default_branch: a
+            .default_branch
+            .or(old.as_ref().and_then(|o| o.default_branch.clone())),
+        branches: keep_vec(a.branches, old.as_ref().map(|o| &o.branches)),
     };
     match existing {
         Some(i) => cfg.groups[i] = g,
@@ -239,6 +269,11 @@ mod tests {
             public_mirror_to: vec![],
             snapshots: None,
             no_materialize: false,
+            auto_clone: None,
+            exclude: vec![],
+            template: None,
+            default_branch: None,
+            branches: vec![],
         }
     }
 

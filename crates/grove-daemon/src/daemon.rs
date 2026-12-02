@@ -34,6 +34,8 @@ pub struct Settings {
     pub remote: String,
     /// Where forge visibility answers are cached (`None` = in memory only).
     pub visibility_cache: Option<PathBuf>,
+    /// The config file, re-read on an IPC `reload` (`None` = reload unavailable).
+    pub config_path: Option<PathBuf>,
 }
 
 impl Settings {
@@ -45,6 +47,7 @@ impl Settings {
             activity_log: Some(state.join("activity.jsonl")),
             remote: "origin".into(),
             visibility_cache: Some(state.join("visibility.json")),
+            config_path: None,
         }
     }
 }
@@ -92,6 +95,8 @@ pub struct Shared {
     pub not_migrated: Vec<PathBuf>,
     /// Repos left alone because an interrupted `grove add`/clone left a marker behind.
     pub stalled: Vec<PathBuf>,
+    /// Repos auto-clone is cloning right now (their markers are expected, not stalled).
+    pub cloning: HashSet<PathBuf>,
 }
 
 pub enum Msg {
@@ -106,6 +111,10 @@ pub enum Msg {
         failures: u32,
         offline: bool,
     },
+    /// Apply a new config: running passes finish, then the loop restarts with it.
+    Reload(Box<Config>),
+    /// Look at the forges for new repos now (auto-clone).
+    ScanRemote,
     Shutdown,
 }
 
@@ -172,6 +181,7 @@ pub struct Ctx {
     pub activity: Arc<Activity>,
     pub tx: Sender<Msg>,
     pub machine: String,
+    pub config_path: Option<PathBuf>,
 }
 
 pub struct Daemon {
@@ -190,12 +200,20 @@ impl Daemon {
             activity: Activity::new(st.activity_log.clone()),
             tx,
             machine: cfg.machine.name.clone(),
+            config_path: st.config_path.clone(),
         };
         let stop = Arc::new(AtomicBool::new(false));
         let server = ipc::serve(&st.socket, ctx.clone(), stop.clone())?;
         let worker = {
             let ctx = ctx.clone();
-            std::thread::spawn(move || run(cfg, st, rx, ctx))
+            std::thread::spawn(move || {
+                let mut cfg = cfg;
+                while let Some(next) = run(cfg, st.clone(), &rx, ctx.clone()) {
+                    grove_core::snapshot::set_max_file_bytes(next.sync.max_file_mb * 1024 * 1024);
+                    ctx.activity.log("reload", None, "configuration reloaded");
+                    cfg = next;
+                }
+            })
         };
         ctx.activity.log("start", None, "daemon started");
         Ok(Daemon {
@@ -421,7 +439,12 @@ fn rescan(
     let mut d = discover(root, groups);
     // A repo whose pass is running may hold `.grove-busy` (purge) for a moment: it is judged
     // when the pass reports back, not now.
-    d.stalled.retain(|r| !running.contains(r));
+    {
+        let cloning = &ctx.shared.lock().unwrap().cloning;
+        d.stalled
+            .retain(|r| !running.contains(r) && !cloning.contains(r));
+        d.managed.retain(|r| !cloning.contains(r));
+    }
     let mut found = d.managed;
     for r in running {
         if !found.contains(r) && r.is_dir() {
@@ -477,7 +500,8 @@ fn rescan(
     (found, added)
 }
 
-fn run(cfg: Config, st: Settings, rx: Receiver<Msg>, ctx: Ctx) {
+/// Runs the loop until shutdown (`None`) or a reload (`Some(new config)`).
+fn run(cfg: Config, st: Settings, rx: &Receiver<Msg>, ctx: Ctx) -> Option<Config> {
     let debounce = Duration::from_millis(cfg.sync.snapshot_debounce_ms);
     let fetch_every = Duration::from_secs(cfg.sync.fetch_interval_s.max(1));
     let root = cfg.root_path();
@@ -521,6 +545,12 @@ fn run(cfg: Config, st: Settings, rx: Receiver<Msg>, ctx: Ctx) {
     let mut next_full = Instant::now();
     // When a debounced rediscovery is due (set by the first event of a burst, never pushed back).
     let mut rescan_at: Option<Instant> = None;
+    let mut reload: Option<Config> = None;
+    let (scan_tx, scan_rx) = channel::<()>();
+    let scanner = {
+        let (cfg, ctx) = (cfg.clone(), ctx.clone());
+        std::thread::spawn(move || crate::remote::scanner(cfg, ctx, scan_rx))
+    };
 
     'main: loop {
         let now = Instant::now();
@@ -592,6 +622,13 @@ fn run(cfg: Config, st: Settings, rx: Receiver<Msg>, ctx: Ctx) {
                     }
                 }
             }
+            Ok(Msg::Reload(new)) => {
+                reload = Some(*new);
+                break;
+            }
+            Ok(Msg::ScanRemote) => {
+                let _ = scan_tx.send(());
+            }
             Ok(Msg::Shutdown) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -656,12 +693,18 @@ fn run(cfg: Config, st: Settings, rx: Receiver<Msg>, ctx: Ctx) {
             }
         }
     }
-    // Workers finish the pass they are running; nothing is cut short.
+    // Workers finish the pass they are running; nothing is cut short. A clone in progress
+    // finishes too.
+    drop(scan_tx);
+    let _ = scanner.join();
     drop(jobs);
     for w in workers {
         let _ = w.join();
     }
-    ctx.activity.log("stop", None, "daemon stopped");
+    if reload.is_none() {
+        ctx.activity.log("stop", None, "daemon stopped");
+    }
+    reload
 }
 
 /// Drops scheduling state of repos that are no longer managed.

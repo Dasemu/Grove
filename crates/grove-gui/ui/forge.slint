@@ -1,0 +1,1833 @@
+// Forge client screens (Phase 9): home inbox, projects by activity, namespace, repository tabs
+// (code, commits, pull requests, issues, actions, local changes) and accounts. All data comes
+// from Rust through the `Hub` global; the components only lay it out and report clicks.
+
+import { Button, CheckBox, ComboBox, LineEdit, Palette, TextEdit } from "std-widgets.slint";
+import { Out, Tone, Card, Badge, H1, Muted, Term } from "common.slint";
+
+export struct MdLine {
+    kind: string,
+    text: string,
+}
+
+export struct RepoCard {
+    key: string,
+    group: string,
+    owner: string,
+    name: string,
+    description: string,
+    visibility: string,
+    updated: string,
+    local: bool,
+    path: string,
+    // Extra badges, comma separated: "archived", "fork", "mirror", "empty".
+    flags: string,
+    issues: int,
+    url: string,
+    default-branch: string,
+}
+
+export struct InboxRow {
+    key: string,
+    repo: string,
+    number: int,
+    title: string,
+    is-pull: bool,
+    author: string,
+    updated: string,
+    reason: string,
+    url: string,
+}
+
+export struct ItemRow {
+    number: int,
+    title: string,
+    author: string,
+    state: string,
+    updated: string,
+    meta: string,
+    url: string,
+}
+
+export struct CommitRow {
+    sha: string,
+    short: string,
+    title: string,
+    author: string,
+    date: string,
+}
+
+export struct DiffLine {
+    kind: string,
+    text: string,
+}
+
+export struct FileView {
+    path: string,
+    status: string,
+    stats: string,
+    lines: [DiffLine],
+}
+
+export struct EntryRow {
+    name: string,
+    path: string,
+    kind: string,
+    size: string,
+}
+
+export struct RunRow {
+    id: string,
+    name: string,
+    title: string,
+    branch: string,
+    event: string,
+    state: string,
+    created: string,
+    url: string,
+}
+
+export struct JobRow {
+    id: string,
+    name: string,
+    state: string,
+}
+
+export struct Post {
+    author: string,
+    date: string,
+    review: string,
+    lines: [MdLine],
+}
+
+export struct CheckRow {
+    name: string,
+    state: string,
+}
+
+export struct AccountRow {
+    id: string,
+    kind: string,
+    url: string,
+    login: string,
+    name: string,
+    source: string,
+    orgs: string,
+    error: string,
+}
+
+export struct NsInfo {
+    name: string,
+    path: string,
+    route: string,
+    owner: string,
+    public-route: string,
+    template: string,
+    auto-clone: string,
+    snapshots: string,
+}
+
+export struct ChangeRow {
+    path: string,
+    status: string,
+    checked: bool,
+}
+
+export global Hub {
+    // ---- shared ----
+    in property <bool> loading;
+    in property <string> error;
+    in property <[string]> namespaces;
+
+    // ---- home ----
+    in property <[InboxRow]> inbox;
+    in property <[RepoCard]> recent;
+    in property <string> home-note;
+
+    // ---- projects ----
+    in property <[RepoCard]> projects;
+    in property <string> projects-note;
+    in-out property <string> projects-filter;
+    in-out property <string> projects-ns: "All namespaces";
+
+    // ---- namespace ----
+    in property <NsInfo> ns;
+    in property <[RepoCard]> ns-repos;
+    in property <[InboxRow]> ns-inbox;
+
+    // ---- repository ----
+    in property <RepoCard> repo;
+    in-out property <string> tab: "code";
+    in property <[string]> branches;
+    in-out property <string> branch;
+    in property <string> code-path;
+    in property <[EntryRow]> entries;
+    in property <string> file-name;
+    in property <[DiffLine]> file-lines;
+    in property <string> readme-name;
+    in property <[MdLine]> readme;
+    in property <[CommitRow]> commits;
+    in property <bool> commit-open;
+    in property <CommitRow> commit;
+    in property <[MdLine]> commit-msg;
+    in property <[FileView]> commit-files;
+    in-out property <string> pr-state: "open";
+    in property <[ItemRow]> pulls;
+    in property <bool> pr-open;
+    in property <ItemRow> pr;
+    in property <string> pr-branches;
+    in property <[MdLine]> pr-body;
+    in property <[Post]> pr-posts;
+    in property <[CheckRow]> pr-checks;
+    in property <[FileView]> pr-files;
+    in property <[CommitRow]> pr-commits;
+    in-out property <string> pr-tab: "conversation";
+    in-out property <string> issue-state: "open";
+    in property <[ItemRow]> issues;
+    in property <bool> issue-open;
+    in property <ItemRow> issue;
+    in property <[MdLine]> issue-body;
+    in property <[Post]> issue-posts;
+    in property <[RunRow]> runs;
+    in property <bool> run-open;
+    in property <RunRow> run;
+    in property <[JobRow]> jobs;
+    in property <string> job-name;
+    in property <[DiffLine]> job-log;
+    in-out property <bool> new-pr-form;
+    in-out property <string> new-pr-head;
+    in-out property <bool> new-issue-form;
+    in property <Out> action-out;
+
+    // ---- local changes ----
+    in property <[string]> local-wts;
+    in-out property <string> local-wt;
+    in property <[ChangeRow]> changes;
+    in property <string> local-note;
+    in property <Out> local-out;
+
+    // ---- accounts ----
+    in property <[AccountRow]> accounts;
+
+    // ---- callbacks ----
+    callback navigate(string);
+    callback refresh-home();
+    callback refresh-projects(bool);
+    callback open-ns(string);
+    callback open-repo(string);
+    callback open-inbox(string, int, bool);
+    callback clone-repo(string);
+    callback open-url(string);
+    callback open-local(string);
+    callback forget-repo(string);
+    callback scan-remote();
+    callback tab-changed(string);
+    callback branch-changed(string);
+    callback open-entry(string, string);
+    callback code-up();
+    callback open-commit(string);
+    callback close-commit();
+    callback pr-filter(string);
+    callback open-pr(int);
+    callback close-pr();
+    callback pr-tab-changed(string);
+    callback issue-filter(string);
+    callback open-issue(int);
+    callback close-issue();
+    callback open-run(string);
+    callback close-run();
+    callback open-job(string, string);
+    callback post-comment(string);
+    callback review(string, string);
+    callback merge(string);
+    callback set-state(bool);
+    callback create-pr(string, string, string, string);
+    callback create-issue(string, string);
+    callback local-wt-changed(string);
+    callback toggle-change(int, bool);
+    callback commit-changes(string, bool);
+    callback push-local();
+    callback new-branch(string);
+    callback refresh-local();
+    callback pr-from-local();
+    callback refresh-accounts();
+}
+
+// ---------- small building blocks ----------
+
+component Clickable inherits Rectangle {
+    callback clicked;
+    border-radius: 6px;
+    background: ta.has-hover ? Palette.foreground.with-alpha(0.06) : transparent;
+    ta := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component Tab inherits Rectangle {
+    in property <string> text;
+    in property <bool> active;
+    callback clicked;
+    height: 30px;
+    width: label.preferred-width + 24px;
+    border-radius: 6px;
+    background: active ? Palette.accent-background.with-alpha(0.22) : ta.has-hover ? Palette.foreground.with-alpha(0.08) : transparent;
+    label := Text {
+        text: root.text;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+        font-weight: root.active ? 700 : 400;
+    }
+
+    ta := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// One markdown display line (already wrapped in Rust).
+component MdText inherits Rectangle {
+    in property <MdLine> line;
+    height: line.kind == "gap" ? 8px : line.kind == "hr" ? 9px : t.preferred-height + (line.kind == "code" ? 2px : 0px);
+    background: line.kind == "code" ? Palette.foreground.with-alpha(0.06) : transparent;
+    if line.kind == "hr": Rectangle {
+        y: 4px;
+        height: 1px;
+        background: Palette.border;
+    }
+    t := Text {
+        x: line.kind == "code" ? 6px : 0px;
+        width: parent.width - self.x;
+        text: line.text;
+        visible: line.kind != "hr" && line.kind != "gap";
+        overflow: elide;
+        font-family: line.kind == "code" ? "monospace" : "";
+        font-size: line.kind == "h1" ? 20px : line.kind == "h2" ? 17px : line.kind == "h3" ? 15px : line.kind == "code" ? 12px : 13px;
+        font-weight: line.kind == "h1" || line.kind == "h2" || line.kind == "h3" ? 700 : 400;
+        color: line.kind == "quote" ? Palette.foreground.with-alpha(0.65) : Palette.foreground;
+    }
+}
+
+component Markdown inherits VerticalLayout {
+    in property <[MdLine]> lines;
+    spacing: 0px;
+    alignment: start;
+    for l in lines: MdText {
+        line: l;
+    }
+}
+
+component DiffText inherits Rectangle {
+    in property <DiffLine> line;
+    height: t.preferred-height;
+    background: line.kind == "add" ? #2e9e5b.with-alpha(0.16) : line.kind == "del" ? #d9483b.with-alpha(0.16) : line.kind == "hunk" ? #3b7dd9.with-alpha(0.12) : transparent;
+    t := Text {
+        x: 6px;
+        width: parent.width - 6px;
+        text: line.text;
+        overflow: elide;
+        font-family: "monospace";
+        font-size: 12px;
+        color: line.kind == "hunk" ? #3b7dd9 : line.kind == "note" ? Palette.foreground.with-alpha(0.6) : Palette.foreground;
+    }
+}
+
+component Diffs inherits VerticalLayout {
+    in property <[FileView]> files;
+    spacing: 10px;
+    alignment: start;
+    if files.length == 0: Muted {
+        text: "No changes to show.";
+    }
+    for f in files: Card {
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: f.path;
+                font-weight: 700;
+                font-family: "monospace";
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+
+            Muted {
+                text: f.stats;
+            }
+
+            Badge {
+                text: f.status;
+                key: f.status == "added" ? "ok" : f.status == "removed" ? "bad" : "muted";
+            }
+        }
+
+        VerticalLayout {
+            spacing: 0px;
+            for l in f.lines: DiffText {
+                line: l;
+            }
+        }
+    }
+}
+
+component StateBadge inherits Badge {
+    in property <string> state;
+    text: state;
+    key: state == "open" || state == "success" || state == "approved" || state == "APPROVED" ? "ok" : state == "merged" ? "synced" : state == "failure" || state == "closed" || state == "CHANGES_REQUESTED" ? "bad" : state == "cancelled" || state == "skipped" || state == "neutral" ? "muted" : "warn";
+}
+
+component RepoRow inherits Rectangle {
+    in property <RepoCard> r;
+    in property <bool> show-group: true;
+    height: card.preferred-height;
+    TouchArea {
+        clicked => {
+            Hub.open-repo(r.key);
+        }
+    }
+
+    card := Card {
+        HorizontalLayout {
+            spacing: 10px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 2px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: (root.show-group ? r.group + " / " : "") + r.name;
+                        font-weight: 700;
+                        font-size: 14px;
+                        overflow: elide;
+                    }
+
+                    Badge {
+                        text: r.visibility;
+                        key: r.visibility == "public" ? "warn" : "muted";
+                    }
+
+                    if r.flags != "": Badge {
+                        text: r.flags;
+                        key: "muted";
+                    }
+                    if !r.local: Badge {
+                        text: "not on this machine";
+                        key: "warn";
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                if r.description != "": Muted {
+                    text: r.description;
+                    wrap: no-wrap;
+                    overflow: elide;
+                }
+                Muted {
+                    text: r.owner + " · updated " + r.updated + (r.issues > 0 ? " · " + r.issues + " open issues" : "");
+                    font-size: 11px;
+                }
+            }
+
+            if !r.local: VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Clone";
+                    clicked => {
+                        Hub.clone-repo(r.key);
+                    }
+                }
+            }
+        }
+    }
+}
+
+component InboxLine inherits Rectangle {
+    in property <InboxRow> i;
+    height: row.preferred-height;
+    TouchArea {
+        clicked => {
+            Hub.open-inbox(i.key, i.number, i.is-pull);
+        }
+    }
+
+    row := HorizontalLayout {
+        padding: 6px;
+        spacing: 8px;
+        Badge {
+            text: i.is-pull ? "PR" : "Issue";
+            key: i.is-pull ? "synced" : "warn";
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            Text {
+                text: i.title;
+                overflow: elide;
+                font-weight: 600;
+            }
+
+            Muted {
+                text: i.repo + " #" + i.number + " · " + i.author + " · " + i.updated;
+                font-size: 11px;
+                wrap: no-wrap;
+                overflow: elide;
+            }
+        }
+
+        Badge {
+            text: i.reason;
+            key: i.reason == "review requested" ? "bad" : i.reason == "assigned" ? "warn" : "muted";
+        }
+    }
+}
+
+component ItemLine inherits Rectangle {
+    in property <ItemRow> it;
+    callback clicked;
+    height: row.preferred-height;
+    TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    row := HorizontalLayout {
+        padding: 6px;
+        spacing: 8px;
+        StateBadge {
+            state: it.state;
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            Text {
+                text: "#" + it.number + "  " + it.title;
+                overflow: elide;
+                font-weight: 600;
+            }
+
+            Muted {
+                text: it.author + " · " + it.updated + (it.meta != "" ? " · " + it.meta : "");
+                font-size: 11px;
+                wrap: no-wrap;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+component CommitLine inherits Rectangle {
+    in property <CommitRow> c;
+    callback clicked;
+    height: row.preferred-height;
+    TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    row := HorizontalLayout {
+        padding: 6px;
+        spacing: 10px;
+        Text {
+            text: c.short;
+            font-family: "monospace";
+            color: #3b7dd9;
+        }
+
+        Text {
+            text: c.title;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+
+        Muted {
+            text: c.author + " · " + c.date;
+            font-size: 11px;
+            wrap: no-wrap;
+        }
+    }
+}
+
+component Posts inherits VerticalLayout {
+    in property <[Post]> posts;
+    spacing: 10px;
+    alignment: start;
+    for p in posts: Card {
+        HorizontalLayout {
+            spacing: 6px;
+            Text {
+                text: p.author;
+                font-weight: 700;
+            }
+
+            Muted {
+                text: p.date;
+                font-size: 11px;
+            }
+
+            if p.review != "": StateBadge {
+                state: p.review;
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+        }
+
+        Markdown {
+            lines: p.lines;
+        }
+    }
+}
+
+component Composer inherits VerticalLayout {
+    in property <bool> pull;
+    in property <string> state;
+    spacing: 6px;
+    body := TextEdit {
+        height: 90px;
+        placeholder-text: "Leave a comment (Markdown)";
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        Button {
+            text: "Comment";
+            enabled: body.text != "";
+            clicked => {
+                Hub.post-comment(body.text);
+                body.text = "";
+            }
+        }
+
+        if root.pull && root.state == "open": Button {
+            text: "Approve";
+            clicked => {
+                Hub.review("approve", body.text);
+                body.text = "";
+            }
+        }
+        if root.pull && root.state == "open": Button {
+            text: "Request changes";
+            enabled: body.text != "";
+            clicked => {
+                Hub.review("request-changes", body.text);
+                body.text = "";
+            }
+        }
+        if root.state == "open": Button {
+            text: root.pull ? "Close pull request" : "Close issue";
+            clicked => {
+                Hub.set-state(false);
+            }
+        }
+        if root.state == "closed": Button {
+            text: "Reopen";
+            clicked => {
+                Hub.set-state(true);
+            }
+        }
+    }
+
+    Term {
+        out: Hub.action-out;
+    }
+}
+
+// ---------- screens ----------
+
+export component HomeView inherits VerticalLayout {
+    spacing: 12px;
+    alignment: start;
+    HorizontalLayout {
+        spacing: 8px;
+        H1 {
+            title: "Home";
+            sub: "Open pull requests and issues that need you, and your most recently active repositories.";
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Button {
+                text: Hub.loading ? "Loading…" : "Refresh";
+                enabled: !Hub.loading;
+                clicked => {
+                    Hub.refresh-home();
+                }
+            }
+        }
+    }
+
+    if Hub.error != "": Text {
+        text: Hub.error;
+        color: #d9483b;
+        overflow: elide;
+    }
+    if Hub.home-note != "": Muted {
+        text: Hub.home-note;
+    }
+    Card {
+        Text {
+            text: "Needs attention (" + Hub.inbox.length + ")";
+            font-weight: 700;
+        }
+
+        if Hub.inbox.length == 0 && !Hub.loading: Muted {
+            text: "Nothing open: no review requests, assignments or open items in your namespaces.";
+        }
+        for i in Hub.inbox: InboxLine {
+            i: i;
+        }
+    }
+
+    Text {
+        text: "Recently active";
+        font-weight: 700;
+        font-size: 15px;
+    }
+
+    for r in Hub.recent: RepoRow {
+        r: r;
+    }
+}
+
+export component ProjectsView inherits VerticalLayout {
+    spacing: 12px;
+    alignment: start;
+    HorizontalLayout {
+        spacing: 8px;
+        H1 {
+            title: "Projects";
+            sub: "Every repository of every namespace, on the forge and on this machine, most recently active first.";
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Button {
+                text: Hub.loading ? "Loading…" : "Refresh";
+                enabled: !Hub.loading;
+                clicked => {
+                    Hub.refresh-projects(true);
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Button {
+                text: "Look for new repos";
+                clicked => {
+                    Hub.scan-remote();
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        LineEdit {
+            placeholder-text: "Filter by name or description";
+            text <=> Hub.projects-filter;
+            edited => {
+                Hub.refresh-projects(false);
+            }
+        }
+
+        ComboBox {
+            width: 220px;
+            model: Hub.namespaces;
+            current-value <=> Hub.projects-ns;
+            selected => {
+                Hub.refresh-projects(false);
+            }
+        }
+    }
+
+    if Hub.error != "": Text {
+        text: Hub.error;
+        color: #d9483b;
+        overflow: elide;
+    }
+    if Hub.projects-note != "": Muted {
+        text: Hub.projects-note;
+    }
+    for r in Hub.projects: RepoRow {
+        r: r;
+    }
+}
+
+export component NamespaceView inherits VerticalLayout {
+    callback new-repo(string);
+    spacing: 12px;
+    alignment: start;
+    HorizontalLayout {
+        spacing: 8px;
+        H1 {
+            title: Hub.ns.name;
+            sub: Hub.ns.path;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Button {
+                text: "New repository";
+                primary: true;
+                clicked => {
+                    root.new-repo(Hub.ns.name);
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Button {
+                text: Hub.loading ? "Loading…" : "Refresh";
+                enabled: !Hub.loading;
+                clicked => {
+                    Hub.open-ns(Hub.ns.name);
+                }
+            }
+        }
+    }
+
+    Card {
+        for kv in [
+            { k: "Repos live on", v: Hub.ns.route },
+            { k: "Owner", v: Hub.ns.owner },
+            { k: "Public repos", v: Hub.ns.public-route },
+            { k: "Template", v: Hub.ns.template },
+            { k: "Auto-clone", v: Hub.ns.auto-clone },
+            { k: "WIP snapshots", v: Hub.ns.snapshots },
+        ]: HorizontalLayout {
+            spacing: 10px;
+            Muted {
+                width: 130px;
+                text: kv.k;
+            }
+
+            Text {
+                text: kv.v;
+                overflow: elide;
+            }
+        }
+    }
+
+    if Hub.error != "": Text {
+        text: Hub.error;
+        color: #d9483b;
+        overflow: elide;
+    }
+    if Hub.ns-inbox.length > 0: Card {
+        Text {
+            text: "Open pull requests and issues (" + Hub.ns-inbox.length + ")";
+            font-weight: 700;
+        }
+
+        for i in Hub.ns-inbox: InboxLine {
+            i: i;
+        }
+    }
+    Text {
+        text: "Repositories (" + Hub.ns-repos.length + ")";
+        font-weight: 700;
+        font-size: 15px;
+    }
+
+    for r in Hub.ns-repos: RepoRow {
+        r: r;
+        show-group: false;
+    }
+}
+
+export component RepoView inherits VerticalLayout {
+    spacing: 12px;
+    alignment: start;
+
+    // header
+    HorizontalLayout {
+        spacing: 8px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 2px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: Hub.repo.owner + " / " + Hub.repo.name;
+                    font-size: 22px;
+                    font-weight: 700;
+                    overflow: elide;
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    Badge {
+                        text: Hub.repo.visibility;
+                        key: Hub.repo.visibility == "public" ? "warn" : "muted";
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+            }
+
+            Muted {
+                text: Hub.repo.description != "" ? Hub.repo.description : Hub.repo.group;
+                wrap: no-wrap;
+                overflow: elide;
+            }
+
+            Muted {
+                text: Hub.repo.local ? Hub.repo.path : "Not on this machine";
+                font-size: 11px;
+            }
+        }
+
+        if Hub.repo.local: VerticalLayout {
+            alignment: center;
+            Button {
+                text: "Open";
+                clicked => {
+                    Hub.open-local(Hub.repo.path);
+                }
+            }
+        }
+        if !Hub.repo.local: VerticalLayout {
+            alignment: center;
+            Button {
+                text: "Clone";
+                primary: true;
+                clicked => {
+                    Hub.clone-repo(Hub.repo.key);
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Button {
+                text: "Open in browser";
+                enabled: Hub.repo.url != "";
+                clicked => {
+                    Hub.open-url(Hub.repo.url);
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 4px;
+        alignment: start;
+        for t in [
+            { id: "code", label: "Code" },
+            { id: "commits", label: "Commits" },
+            { id: "pulls", label: "Pull requests" },
+            { id: "issues", label: "Issues" },
+            { id: "actions", label: "Actions" },
+            { id: "local", label: "Local changes" },
+        ]: Tab {
+            text: t.label;
+            active: Hub.tab == t.id;
+            clicked => {
+                Hub.tab = t.id;
+                Hub.tab-changed(t.id);
+            }
+        }
+    }
+
+    if Hub.error != "": Text {
+        text: Hub.error;
+        color: #d9483b;
+        overflow: elide;
+    }
+    if Hub.loading: Muted {
+        text: "Loading…";
+    }
+
+    // ---- code ----
+    if Hub.tab == "code": VerticalLayout {
+        spacing: 10px;
+        alignment: start;
+        HorizontalLayout {
+            spacing: 8px;
+            ComboBox {
+                width: 220px;
+                model: Hub.branches;
+                current-value <=> Hub.branch;
+                selected(b) => {
+                    Hub.branch-changed(b);
+                }
+            }
+
+            Button {
+                text: "Up";
+                enabled: Hub.code-path != "" || Hub.file-name != "";
+                clicked => {
+                    Hub.code-up();
+                }
+            }
+
+            Text {
+                text: "/" + Hub.code-path;
+                vertical-alignment: center;
+                font-family: "monospace";
+                overflow: elide;
+            }
+        }
+
+        if Hub.file-name == "": Card {
+            if Hub.entries.length == 0 && !Hub.loading: Muted {
+                text: "Empty.";
+            }
+            for e in Hub.entries: Clickable {
+                height: 26px;
+                clicked => {
+                    Hub.open-entry(e.path, e.kind);
+                }
+                HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    spacing: 8px;
+                    Text {
+                        width: 18px;
+                        text: e.kind == "dir" ? "▸" : " ";
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: e.name;
+                        vertical-alignment: center;
+                        font-weight: e.kind == "dir" ? 700 : 400;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+
+                    Muted {
+                        text: e.size;
+                        vertical-alignment: center;
+                        font-size: 11px;
+                    }
+                }
+            }
+        }
+        if Hub.file-name != "": Card {
+            Text {
+                text: Hub.file-name;
+                font-weight: 700;
+                font-family: "monospace";
+            }
+
+            VerticalLayout {
+                spacing: 0px;
+                for l in Hub.file-lines: DiffText {
+                    line: l;
+                }
+            }
+        }
+        if Hub.file-name == "" && Hub.readme.length > 0: Card {
+            Muted {
+                text: Hub.readme-name;
+                font-size: 11px;
+            }
+
+            Markdown {
+                lines: Hub.readme;
+            }
+        }
+    }
+
+    // ---- commits ----
+    if Hub.tab == "commits" && !Hub.commit-open: VerticalLayout {
+        spacing: 10px;
+        alignment: start;
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            ComboBox {
+                width: 220px;
+                model: Hub.branches;
+                current-value <=> Hub.branch;
+                selected(b) => {
+                    Hub.branch-changed(b);
+                }
+            }
+        }
+
+        Card {
+            for c in Hub.commits: CommitLine {
+                c: c;
+                clicked => {
+                    Hub.open-commit(c.sha);
+                }
+            }
+        }
+    }
+    if Hub.tab == "commits" && Hub.commit-open: VerticalLayout {
+        spacing: 10px;
+        alignment: start;
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Button {
+                text: "Back to commits";
+                clicked => {
+                    Hub.close-commit();
+                }
+            }
+
+            Text {
+                text: Hub.commit.short + " · " + Hub.commit.author + " · " + Hub.commit.date;
+                vertical-alignment: center;
+                font-family: "monospace";
+            }
+        }
+
+        Card {
+            Markdown {
+                lines: Hub.commit-msg;
+            }
+        }
+
+        Diffs {
+            files: Hub.commit-files;
+        }
+    }
+
+    // ---- pull requests ----
+    if Hub.tab == "pulls" && !Hub.pr-open && !Hub.new-pr-form: VerticalLayout {
+        spacing: 10px;
+        alignment: start;
+        HorizontalLayout {
+            spacing: 4px;
+            alignment: start;
+            for s in ["open", "closed", "all"]: Tab {
+                text: s;
+                active: Hub.pr-state == s;
+                clicked => {
+                    Hub.pr-state = s;
+                    Hub.pr-filter(s);
+                }
+            }
+            Rectangle {
+                width: 16px;
+            }
+
+            Button {
+                text: "New pull request";
+                clicked => {
+                    Hub.new-pr-head = "";
+                    Hub.new-pr-form = true;
+                }
+            }
+        }
+
+        Card {
+            if Hub.pulls.length == 0 && !Hub.loading: Muted {
+                text: "No pull requests.";
+            }
+            for p in Hub.pulls: ItemLine {
+                it: p;
+                clicked => {
+                    Hub.open-pr(p.number);
+                }
+            }
+        }
+    }
+    if Hub.tab == "pulls" && Hub.new-pr-form: Card {
+        Text {
+            text: "New pull request";
+            font-weight: 700;
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            Muted {
+                text: "From";
+                vertical-alignment: center;
+            }
+
+            head := ComboBox {
+                model: Hub.branches;
+                current-value: Hub.new-pr-head != "" ? Hub.new-pr-head : Hub.branches.length > 1 ? Hub.branches[1] : "";
+            }
+
+            Muted {
+                text: "into";
+                vertical-alignment: center;
+            }
+
+            base := ComboBox {
+                model: Hub.branches;
+                current-value: Hub.repo.default-branch;
+            }
+        }
+
+        title := LineEdit {
+            placeholder-text: "Title";
+        }
+
+        body := TextEdit {
+            height: 120px;
+            placeholder-text: "Description (Markdown)";
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Button {
+                text: "Create pull request";
+                primary: true;
+                enabled: title.text != "" && head.current-value != base.current-value;
+                clicked => {
+                    Hub.create-pr(head.current-value, base.current-value, title.text, body.text);
+                }
+            }
+
+            Button {
+                text: "Cancel";
+                clicked => {
+                    Hub.new-pr-form = false;
+                }
+            }
+        }
+
+        Term {
+            out: Hub.action-out;
+        }
+    }
+    if Hub.tab == "pulls" && Hub.pr-open: VerticalLayout {
+        spacing: 10px;
+        alignment: start;
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Button {
+                text: "Back";
+                clicked => {
+                    Hub.close-pr();
+                }
+            }
+
+            Button {
+                text: "Open in browser";
+                clicked => {
+                    Hub.open-url(Hub.pr.url);
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            StateBadge {
+                state: Hub.pr.state;
+            }
+
+            Text {
+                text: "#" + Hub.pr.number + "  " + Hub.pr.title;
+                font-size: 18px;
+                font-weight: 700;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+        }
+
+        Muted {
+            text: Hub.pr.author + " wants to merge " + Hub.pr-branches + " · " + Hub.pr.updated;
+        }
+
+        HorizontalLayout {
+            spacing: 4px;
+            alignment: start;
+            for t in [
+                { id: "conversation", label: "Conversation" },
+                { id: "files", label: "Files changed" },
+                { id: "commits", label: "Commits" },
+                { id: "checks", label: "Checks" },
+            ]: Tab {
+                text: t.label;
+                active: Hub.pr-tab == t.id;
+                clicked => {
+                    Hub.pr-tab = t.id;
+                    Hub.pr-tab-changed(t.id);
+                }
+            }
+        }
+
+        if Hub.pr-tab == "conversation": VerticalLayout {
+            spacing: 10px;
+            alignment: start;
+            Card {
+                if Hub.pr-body.length == 0: Muted {
+                    text: "No description.";
+                }
+                Markdown {
+                    lines: Hub.pr-body;
+                }
+            }
+
+            Posts {
+                posts: Hub.pr-posts;
+            }
+
+            if Hub.pr.state == "open": Card {
+                Text {
+                    text: "Merge";
+                    font-weight: 700;
+                }
+
+                Muted {
+                    text: Hub.pr.meta;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    Button {
+                        text: "Merge commit";
+                        clicked => {
+                            Hub.merge("merge");
+                        }
+                    }
+
+                    Button {
+                        text: "Squash and merge";
+                        clicked => {
+                            Hub.merge("squash");
+                        }
+                    }
+
+                    Button {
+                        text: "Rebase and merge";
+                        clicked => {
+                            Hub.merge("rebase");
+                        }
+                    }
+                }
+            }
+            Composer {
+                pull: true;
+                state: Hub.pr.state == "merged" ? "merged" : Hub.pr.state;
+            }
+        }
+        if Hub.pr-tab == "files": Diffs {
+            files: Hub.pr-files;
+        }
+        if Hub.pr-tab == "commits": Card {
+            for c in Hub.pr-commits: CommitLine {
+                c: c;
+            }
+        }
+        if Hub.pr-tab == "checks": Card {
+            if Hub.pr-checks.length == 0: Muted {
+                text: "No checks reported for the head commit.";
+            }
+            for c in Hub.pr-checks: HorizontalLayout {
+                spacing: 8px;
+                StateBadge {
+                    state: c.state;
+                }
+
+                Text {
+                    text: c.name;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+
+    // ---- issues ----
+    if Hub.tab == "issues" && !Hub.issue-open && !Hub.new-issue-form: VerticalLayout {
+        spacing: 10px;
+        alignment: start;
+        HorizontalLayout {
+            spacing: 4px;
+            alignment: start;
+            for s in ["open", "closed", "all"]: Tab {
+                text: s;
+                active: Hub.issue-state == s;
+                clicked => {
+                    Hub.issue-state = s;
+                    Hub.issue-filter(s);
+                }
+            }
+            Rectangle {
+                width: 16px;
+            }
+
+            Button {
+                text: "New issue";
+                clicked => {
+                    Hub.new-issue-form = true;
+                }
+            }
+        }
+
+        Card {
+            if Hub.issues.length == 0 && !Hub.loading: Muted {
+                text: "No issues.";
+            }
+            for i in Hub.issues: ItemLine {
+                it: i;
+                clicked => {
+                    Hub.open-issue(i.number);
+                }
+            }
+        }
+    }
+    if Hub.tab == "issues" && Hub.new-issue-form: Card {
+        Text {
+            text: "New issue";
+            font-weight: 700;
+        }
+
+        ititle := LineEdit {
+            placeholder-text: "Title";
+        }
+
+        ibody := TextEdit {
+            height: 120px;
+            placeholder-text: "Description (Markdown)";
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Button {
+                text: "Create issue";
+                primary: true;
+                enabled: ititle.text != "";
+                clicked => {
+                    Hub.create-issue(ititle.text, ibody.text);
+                }
+            }
+
+            Button {
+                text: "Cancel";
+                clicked => {
+                    Hub.new-issue-form = false;
+                }
+            }
+        }
+
+        Term {
+            out: Hub.action-out;
+        }
+    }
+    if Hub.tab == "issues" && Hub.issue-open: VerticalLayout {
+        spacing: 10px;
+        alignment: start;
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Button {
+                text: "Back";
+                clicked => {
+                    Hub.close-issue();
+                }
+            }
+
+            Button {
+                text: "Open in browser";
+                clicked => {
+                    Hub.open-url(Hub.issue.url);
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            StateBadge {
+                state: Hub.issue.state;
+            }
+
+            Text {
+                text: "#" + Hub.issue.number + "  " + Hub.issue.title;
+                font-size: 18px;
+                font-weight: 700;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+        }
+
+        Muted {
+            text: Hub.issue.author + " · " + Hub.issue.updated + (Hub.issue.meta != "" ? " · " + Hub.issue.meta : "");
+        }
+
+        Card {
+            if Hub.issue-body.length == 0: Muted {
+                text: "No description.";
+            }
+            Markdown {
+                lines: Hub.issue-body;
+            }
+        }
+
+        Posts {
+            posts: Hub.issue-posts;
+        }
+
+        Composer {
+            pull: false;
+            state: Hub.issue.state;
+        }
+    }
+
+    // ---- actions ----
+    if Hub.tab == "actions" && !Hub.run-open: Card {
+        if Hub.runs.length == 0 && !Hub.loading: Muted {
+            text: "No workflow runs (or this forge has no Actions API).";
+        }
+        for r in Hub.runs: Clickable {
+            height: rr.preferred-height;
+            clicked => {
+                Hub.open-run(r.id);
+            }
+            rr := HorizontalLayout {
+                padding: 6px;
+                spacing: 8px;
+                StateBadge {
+                    state: r.state;
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    Text {
+                        text: r.title != "" ? r.title : r.name;
+                        overflow: elide;
+                        font-weight: 600;
+                    }
+
+                    Muted {
+                        text: r.name + " · " + r.branch + " · " + r.event + " · " + r.created;
+                        font-size: 11px;
+                        wrap: no-wrap;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+    }
+    if Hub.tab == "actions" && Hub.run-open: VerticalLayout {
+        spacing: 10px;
+        alignment: start;
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Button {
+                text: "Back to runs";
+                clicked => {
+                    Hub.close-run();
+                }
+            }
+
+            Button {
+                text: "Open in browser";
+                enabled: Hub.run.url != "";
+                clicked => {
+                    Hub.open-url(Hub.run.url);
+                }
+            }
+
+            Text {
+                text: (Hub.run.title != "" ? Hub.run.title : Hub.run.name) + " · " + Hub.run.branch;
+                vertical-alignment: center;
+                font-weight: 700;
+                overflow: elide;
+            }
+        }
+
+        Card {
+            for j in Hub.jobs: Clickable {
+                height: 28px;
+                clicked => {
+                    Hub.open-job(j.id, j.name);
+                }
+                HorizontalLayout {
+                    padding-left: 6px;
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        StateBadge {
+                            state: j.state;
+                        }
+                    }
+
+                    Text {
+                        text: j.name;
+                        vertical-alignment: center;
+                        font-weight: Hub.job-name == j.name ? 700 : 400;
+                    }
+                }
+            }
+        }
+
+        if Hub.job-name != "": Card {
+            Text {
+                text: "Log: " + Hub.job-name;
+                font-weight: 700;
+            }
+
+            VerticalLayout {
+                spacing: 0px;
+                for l in Hub.job-log: DiffText {
+                    line: l;
+                }
+            }
+        }
+    }
+
+    // ---- local changes ----
+    if Hub.tab == "local": VerticalLayout {
+        spacing: 10px;
+        alignment: start;
+        if !Hub.repo.local: Card {
+            Muted {
+                text: "This repository is not on this machine. Clone it first.";
+            }
+        }
+        if Hub.repo.local: HorizontalLayout {
+            spacing: 8px;
+            Muted {
+                text: "Worktree";
+                vertical-alignment: center;
+            }
+
+            ComboBox {
+                width: 260px;
+                model: Hub.local-wts;
+                current-value <=> Hub.local-wt;
+                selected(w) => {
+                    Hub.local-wt-changed(w);
+                }
+            }
+
+            Button {
+                text: "Refresh";
+                clicked => {
+                    Hub.refresh-local();
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+        }
+        if Hub.repo.local && Hub.local-note != "": Muted {
+            text: Hub.local-note;
+        }
+        if Hub.repo.local: Card {
+            Text {
+                text: "Changes (" + Hub.changes.length + ")";
+                font-weight: 700;
+            }
+
+            if Hub.changes.length == 0: Muted {
+                text: "Nothing to commit.";
+            }
+            for c[i] in Hub.changes: HorizontalLayout {
+                spacing: 8px;
+                CheckBox {
+                    checked: c.checked;
+                    toggled => {
+                        Hub.toggle-change(i, self.checked);
+                    }
+                }
+
+                Text {
+                    width: 24px;
+                    text: c.status;
+                    font-family: "monospace";
+                    vertical-alignment: center;
+                    color: c.status == "D" ? #d9483b : c.status == "??" || c.status == "A" ? #2e9e5b : #d98e1f;
+                }
+
+                Text {
+                    text: c.path;
+                    font-family: "monospace";
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+            }
+            msg := TextEdit {
+                height: 80px;
+                placeholder-text: "Commit message (first line: summary)";
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Button {
+                    text: "Commit";
+                    enabled: msg.text != "" && Hub.changes.length > 0;
+                    clicked => {
+                        Hub.commit-changes(msg.text, false);
+                        msg.text = "";
+                    }
+                }
+
+                Button {
+                    text: "Commit and push";
+                    primary: true;
+                    enabled: msg.text != "" && Hub.changes.length > 0;
+                    clicked => {
+                        Hub.commit-changes(msg.text, true);
+                        msg.text = "";
+                    }
+                }
+
+                Button {
+                    text: "Push";
+                    clicked => {
+                        Hub.push-local();
+                    }
+                }
+
+                Button {
+                    text: "Open pull request";
+                    clicked => {
+                        Hub.pr-from-local();
+                    }
+                }
+            }
+        }
+        if Hub.repo.local: Card {
+            Text {
+                text: "New branch";
+                font-weight: 700;
+            }
+
+            Muted {
+                text: "Creates the branch from the selected worktree's commit, in its own worktree next to the others, and pushes it.";
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                bname := LineEdit {
+                    placeholder-text: "feat/something";
+                }
+
+                Button {
+                    text: "Create branch";
+                    enabled: bname.text != "";
+                    clicked => {
+                        Hub.new-branch(bname.text);
+                        bname.text = "";
+                    }
+                }
+            }
+        }
+        Term {
+            out: Hub.local-out;
+        }
+    }
+}
+
+export component AccountsView inherits VerticalLayout {
+    callback login(string, string);
+    callback goto-settings();
+    spacing: 12px;
+    alignment: start;
+    HorizontalLayout {
+        spacing: 8px;
+        H1 {
+            title: "Accounts";
+            sub: "The forge accounts grove works with: who each token belongs to, where it comes from and which organisations it sees.";
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Button {
+                text: Hub.loading ? "Checking…" : "Check again";
+                enabled: !Hub.loading;
+                clicked => {
+                    Hub.refresh-accounts();
+                }
+            }
+        }
+    }
+
+    if Hub.accounts.length == 0 && !Hub.loading: Card {
+        Muted {
+            text: "No providers configured yet.";
+        }
+
+        HorizontalLayout {
+            alignment: start;
+            Button {
+                text: "Add a provider in Settings";
+                clicked => {
+                    root.goto-settings();
+                }
+            }
+        }
+    }
+    for a in Hub.accounts: Card {
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: a.id;
+                font-weight: 700;
+                font-size: 15px;
+            }
+
+            Badge {
+                text: a.kind;
+                key: "muted";
+            }
+
+            Badge {
+                text: a.error == "" ? "connected" : "not connected";
+                key: a.error == "" ? "ok" : "bad";
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+        }
+
+        for kv in [
+            { k: "Server", v: a.url },
+            { k: "Signed in as", v: a.login + (a.name != "" ? " (" + a.name + ")" : "") },
+            { k: "Token from", v: a.source },
+            { k: "Organisations", v: a.orgs },
+        ]: HorizontalLayout {
+            spacing: 10px;
+            Muted {
+                width: 120px;
+                text: kv.k;
+            }
+
+            Text {
+                text: kv.v;
+                overflow: elide;
+            }
+        }
+        if a.error != "": Text {
+            text: a.error;
+            color: #d9483b;
+            overflow: elide;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            tok := LineEdit {
+                placeholder-text: "New API token for " + a.id;
+                input-type: password;
+            }
+
+            Button {
+                text: "Save token";
+                enabled: tok.text != "";
+                clicked => {
+                    root.login(a.id, tok.text);
+                    tok.text = "";
+                }
+            }
+        }
+    }
+}

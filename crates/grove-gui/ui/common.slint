@@ -1,0 +1,116 @@
+import { Palette } from "std-widgets.slint";
+
+export struct Out {
+    text: string,
+    ok: bool,
+}
+
+// Pill / badge colour by state key.
+export global Tone {
+    pure public function of(key: string) -> color {
+        if key == "synced" || key == "ok" {
+            return #2e9e5b;
+        }
+        if key == "diverged" || key == "error" || key == "bad" {
+            return #d9483b;
+        }
+        if key == "paused" || key == "offline" || key == "muted" {
+            return #8a8f98;
+        }
+        return #d98e1f;
+    }
+}
+
+export component Card inherits Rectangle {
+    background: Palette.control-background;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Palette.border;
+    VerticalLayout {
+        padding: 14px;
+        spacing: 8px;
+        alignment: start;
+        @children
+    }
+}
+
+export component Badge inherits Rectangle {
+    in property <string> text;
+    in property <string> key;
+    background: Tone.of(key).with-alpha(0.18);
+    border-radius: 10px;
+    height: 20px;
+    width: label.preferred-width + 16px;
+    label := Text {
+        text: root.text;
+        color: Tone.of(root.key);
+        font-size: 11px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+export component H1 inherits VerticalLayout {
+    in property <string> title;
+    in property <string> sub;
+    spacing: 2px;
+    alignment: start;
+    Text {
+        text: root.title;
+        font-size: 22px;
+        font-weight: 700;
+    }
+
+    Text {
+        text: root.sub;
+        color: Palette.foreground.with-alpha(0.65);
+        wrap: word-wrap;
+    }
+}
+
+export component Muted inherits Text {
+    color: Palette.foreground.with-alpha(0.65);
+    wrap: word-wrap;
+}
+
+export component Term inherits Rectangle {
+    in property <Out> out;
+    visible: out.text != "";
+    height: out.text == "" ? 0px : label.preferred-height + 20px;
+    background: out.ok ? Palette.control-background : #d9483b.with-alpha(0.14);
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: out.ok ? Palette.border : #d9483b;
+    label := Text {
+        x: 10px;
+        y: 10px;
+        width: parent.width - 20px;
+        text: root.out.text;
+        font-family: "monospace";
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+}
+
+export component NavItem inherits Rectangle {
+    in property <string> text;
+    in property <bool> active;
+    callback clicked;
+    height: 34px;
+    border-radius: 6px;
+    background: active ? Palette.accent-background.with-alpha(0.22) : ta.has-hover ? Palette.foreground.with-alpha(0.08) : transparent;
+    Text {
+        x: 12px;
+        text: root.text;
+        vertical-alignment: center;
+        font-weight: root.active ? 700 : 400;
+    }
+
+    ta := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+

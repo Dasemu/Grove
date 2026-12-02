@@ -1,14 +1,13 @@
-//! Onboarding, new-repo, import and bootstrap flows (Phase 4).
+//! Onboarding, new-repo, import and bootstrap flows (Phase 4), shared by the CLI and the daemon
+//! (auto-clone, Phase 9).
 
+use crate::{MirrorSpec, NewRepo, Provider, PullMirrorSpec, RemoteRepo, build, token, url};
 use anyhow::{Context, Result, bail};
 use grove_core::config::{
     Config, Group, Layout, Machine, Protocol, Provider as ProviderCfg, ProviderKind, Root,
 };
 use grove_core::git::Git;
 use grove_core::registry::{Entry, Registry, clone_bare_layout, init_bare_layout, push_initial};
-use grove_providers::{
-    MirrorSpec, NewRepo, Provider, PullMirrorSpec, RemoteRepo, build, token, url,
-};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -180,6 +179,11 @@ pub fn init(path: &Path, a: InitArgs, force: bool) -> Result<Config> {
             snapshots: None,
             owners: Default::default(),
             public: None,
+            auto_clone: None,
+            auto_clone_exclude: vec![],
+            template: None,
+            default_branch: None,
+            branches: vec![],
         }],
         sync: Default::default(),
         open: Default::default(),
@@ -424,9 +428,18 @@ pub fn repoint_mirror_origin(cfg: &Config, path: &Path) -> Result<Option<String>
     Ok(Some(target))
 }
 
-/// Lists the group's remote repos that are not on disk; clones the named ones.
-pub fn import(cfg: &Config, group_name: &str, wanted: &[String]) -> Result<()> {
-    let grp = group(cfg, group_name)?;
+/// What a scan of one group's forges found: the connected forges (provider id, forge), the
+/// remote repos missing on disk (with the index of their forge), and the plain clones that
+/// still need `grove add`.
+pub struct Scan {
+    pub forges: Vec<(String, Forge)>,
+    pub missing: Vec<(RemoteRepo, usize)>,
+    pub plain: Vec<RemoteRepo>,
+}
+
+/// Lists the group's remote repos (each route of a split group on its own thread) and compares
+/// them with what is in `<root>/<group>`.
+pub fn scan_group(cfg: &Config, grp: &Group) -> Result<Scan> {
     // (provider id, visibility filter): one side per route.
     let sides = match &grp.public {
         Some(p) => vec![
@@ -436,12 +449,10 @@ pub fn import(cfg: &Config, group_name: &str, wanted: &[String]) -> Result<()> {
         None => vec![(grp.primary.clone(), None)],
     };
     let gdir = cfg.root_path().join(&grp.name);
-    // Both routes of a split group are queried at the same time.
     let scanned: Vec<Result<(String, Forge, Vec<RemoteRepo>)>> = std::thread::scope(|sc| {
         let hs: Vec<_> = sides
             .iter()
             .map(|(pid, vis)| {
-                let grp = &grp;
                 sc.spawn(move || {
                     let f = connect(cfg, pid)?;
                     let owner = grp.owner(pid).unwrap_or(&f.login).to_string();
@@ -467,21 +478,83 @@ pub fn import(cfg: &Config, group_name: &str, wanted: &[String]) -> Result<()> {
             })
             .collect()
     });
-    let mut forges = Vec::new();
-    let mut missing: Vec<(RemoteRepo, usize)> = Vec::new();
-    let mut plain: Vec<RemoteRepo> = Vec::new();
+    let mut out = Scan {
+        forges: Vec::new(),
+        missing: Vec::new(),
+        plain: Vec::new(),
+    };
     let local = Local::scan(&gdir);
     for res in scanned {
         let (pid, f, repos) = res?;
         for r in repos {
             if local.is_plain(&r) {
-                plain.push(r);
-            } else if !local.has(&r) && !missing.iter().any(|(m, _)| m.name == r.name) {
-                missing.push((r, forges.len()));
+                out.plain.push(r);
+            } else if !local.has(&r) && !out.missing.iter().any(|(m, _)| m.name == r.name) {
+                out.missing.push((r, out.forges.len()));
             }
         }
-        forges.push((pid, f));
+        out.forges.push((pid, f));
     }
+    Ok(out)
+}
+
+/// Clones `r` (listed on `forge`) into `<root>/<group>/<name>` and registers it. A read-only
+/// pull mirror is cloned from its writable source instead, under the mirror's name. Returns a
+/// note for the user when the source was used.
+pub fn clone_into_group(
+    cfg: &Config,
+    grp: &Group,
+    forge: &Forge,
+    r: &RemoteRepo,
+) -> Result<Option<String>> {
+    let w = &r.name;
+    let gdir = cfg.root_path().join(&grp.name);
+    let mut note = None;
+    let source;
+    let (forge, src) = match mirror_source(cfg, r)? {
+        Some(s) => {
+            source = s;
+            if source.1.private != r.private {
+                bail!(
+                    "{}/{} is a mirror of {}/{}, whose visibility differs; import the source by hand",
+                    r.owner,
+                    r.name,
+                    source.1.owner,
+                    source.1.name
+                );
+            }
+            note = Some(format!(
+                "{}/{} is a read-only mirror; cloned its source {}/{}",
+                r.owner, r.name, source.1.owner, source.1.name
+            ));
+            (&source.0, &source.1)
+        }
+        None => (forge, r),
+    };
+    let url = forge.clone_url(src)?;
+    let dir = gdir.join(w);
+    // Refuses a non-empty directory and cleans up after itself on failure.
+    clone_bare_layout(&url, &dir, &forge.git_env)?;
+    register(
+        cfg,
+        &Entry {
+            group: grp.name.clone(),
+            name: w.clone(),
+            url: forge.registry_url(src)?,
+        },
+    )?;
+    Ok(note)
+}
+
+/// Lists the group's remote repos that are not on disk; clones the named ones.
+pub fn import(cfg: &Config, group_name: &str, wanted: &[String]) -> Result<()> {
+    let grp = group(cfg, group_name)?;
+    let gdir = cfg.root_path().join(&grp.name);
+    let Scan {
+        forges,
+        missing,
+        plain,
+    } = scan_group(cfg, grp)?;
     if wanted.is_empty() {
         println!("repos of group {} not yet in {}:", grp.name, gdir.display());
         for (r, i) in &missing {
@@ -514,48 +587,17 @@ pub fn import(cfg: &Config, group_name: &str, wanted: &[String]) -> Result<()> {
             failed.push(w.clone());
             continue;
         };
-        let forge = &forges[*i].1;
-        let res = (|| -> Result<()> {
-            // A read-only pull mirror is cloned from its writable source instead, under the
-            // mirror's name (the one listed, matched against what is on disk and registered).
-            let source;
-            let (forge, r) = match mirror_source(cfg, r)? {
-                Some(s) => {
-                    source = s;
-                    if source.1.private != r.private {
-                        bail!(
-                            "{}/{} is a mirror of {}/{}, whose visibility differs; import the source by hand",
-                            r.owner,
-                            r.name,
-                            source.1.owner,
-                            source.1.name
-                        );
-                    }
-                    println!(
-                        "{w}: {}/{} is a read-only mirror; cloning its source {}/{}",
-                        r.owner, r.name, source.1.owner, source.1.name
-                    );
-                    (&source.0, &source.1)
+        match clone_into_group(cfg, grp, &forges[*i].1, r) {
+            Ok(note) => {
+                if let Some(n) = note {
+                    println!("{w}: {n}");
                 }
-                None => (forge, r),
-            };
-            let url = forge.clone_url(r)?;
-            let dir = gdir.join(w);
-            // Refuses a non-empty directory and cleans up after itself on failure.
-            clone_bare_layout(&url, &dir, &forge.git_env)?;
-            println!("imported {w} -> {}", dir.display());
-            register(
-                cfg,
-                &Entry {
-                    group: grp.name.clone(),
-                    name: w.clone(),
-                    url: forge.registry_url(r)?,
-                },
-            )
-        })();
-        if let Err(e) = res {
-            println!("FAILED {w}: {e:#}");
-            failed.push(w.clone());
+                println!("imported {w} -> {}", gdir.join(w).display());
+            }
+            Err(e) => {
+                println!("FAILED {w}: {e:#}");
+                failed.push(w.clone());
+            }
         }
     }
     if !failed.is_empty() {
@@ -569,6 +611,84 @@ pub fn import(cfg: &Config, group_name: &str, wanted: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// `group/name` of the repos auto-clone leaves alone, from the config repo (empty without one,
+/// or when it cannot be read).
+pub fn ignored_repos(cfg: &Config) -> Vec<String> {
+    if cfg.config_repo.is_none() {
+        return Vec::new();
+    }
+    config_repo_open(cfg, false)
+        .and_then(|(dir, _)| read_registry(&dir))
+        .map(|r| r.ignored)
+        .unwrap_or_default()
+}
+
+/// Adds `group/name` to the config repo's ignore list, so auto-clone leaves it alone on every
+/// machine. Without a config repo nothing is shared: returns `false`.
+pub fn ignore_repo(cfg: &Config, group: &str, name: &str) -> Result<bool> {
+    if cfg.config_repo.is_none() {
+        return Ok(false);
+    }
+    let (dir, forge) = config_repo_open(cfg, true)?;
+    let mut reg = read_registry(&dir)?;
+    let key = format!("{group}/{name}");
+    if !reg.ignored.iter().any(|i| i.eq_ignore_ascii_case(&key)) {
+        reg.ignored.push(key.clone());
+        reg.ignored.sort();
+    }
+    reg.repos.retain(|e| !(e.group == group && e.name == name));
+    fs::write(dir.join("repos.toml"), reg.to_text())?;
+    commit_and_push(cfg, &dir, &forge, &format!("ignore {key}"))?;
+    Ok(true)
+}
+
+/// Takes `group/name` off the ignore list (auto-clone may clone it again).
+pub fn unignore_repo(cfg: &Config, group: &str, name: &str) -> Result<bool> {
+    if cfg.config_repo.is_none() {
+        return Ok(false);
+    }
+    let (dir, forge) = config_repo_open(cfg, true)?;
+    let mut reg = read_registry(&dir)?;
+    let key = format!("{group}/{name}");
+    let before = reg.ignored.len();
+    reg.ignored.retain(|i| !i.eq_ignore_ascii_case(&key));
+    if reg.ignored.len() == before {
+        return Ok(false);
+    }
+    fs::write(dir.join("repos.toml"), reg.to_text())?;
+    commit_and_push(cfg, &dir, &forge, &format!("unignore {key}"))?;
+    Ok(true)
+}
+
+/// Whether the group clones new remote repos by itself (group setting, else `sync.auto_clone`).
+pub fn auto_clone_on(cfg: &Config, grp: &Group) -> bool {
+    grp.auto_clone.unwrap_or(cfg.sync.auto_clone)
+}
+
+/// The remote repos of `grp` that auto-clone would clone now: missing on disk, not archived or
+/// forks (unless allowed), not excluded by name, not on the ignore list (`group/name`, any case).
+pub fn auto_clone_candidates<'a>(
+    cfg: &Config,
+    grp: &Group,
+    scan: &'a Scan,
+    ignored: &[String],
+) -> Vec<&'a (RemoteRepo, usize)> {
+    scan.missing
+        .iter()
+        .filter(|(r, _)| cfg.sync.auto_clone_archived || !r.archived)
+        .filter(|(r, _)| cfg.sync.auto_clone_forks || !r.fork)
+        .filter(|(r, _)| {
+            !grp.auto_clone_exclude
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(&r.name))
+        })
+        .filter(|(r, _)| {
+            let key = format!("{}/{}", grp.name, r.name);
+            !ignored.iter().any(|i| i.eq_ignore_ascii_case(&key))
+        })
+        .collect()
+}
+
 // ---- config repo -------------------------------------------------------------------------
 
 fn config_repo_dir() -> Result<PathBuf> {
@@ -578,7 +698,7 @@ fn config_repo_dir() -> Result<PathBuf> {
 }
 
 /// Makes sure the local clone of the config repo exists and is current. Returns its path.
-pub(crate) fn config_repo_open(cfg: &Config, create: bool) -> Result<(PathBuf, Forge)> {
+pub fn config_repo_open(cfg: &Config, create: bool) -> Result<(PathBuf, Forge)> {
     let cr = cfg
         .config_repo
         .as_ref()
@@ -625,7 +745,7 @@ fn read_registry(dir: &Path) -> Result<Registry> {
     }
 }
 
-pub(crate) fn commit_and_push(cfg: &Config, dir: &Path, forge: &Forge, msg: &str) -> Result<()> {
+pub fn commit_and_push(cfg: &Config, dir: &Path, forge: &Forge, msg: &str) -> Result<()> {
     let g = Git::new(dir)
         .with_env("GIT_AUTHOR_NAME", "grove")
         .with_env("GIT_AUTHOR_EMAIL", "grove@localhost")
@@ -808,6 +928,8 @@ mod tests {
             ssh_url: String::new(),
             default_branch: "main".into(),
             mirror_of: None,
+            archived: false,
+            fork: false,
         }
     }
 

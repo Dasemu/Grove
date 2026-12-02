@@ -33,7 +33,8 @@ fn main() -> Result<()> {
         unsafe { std::env::set_var(k, v) };
     }
     grove_core::git::set_timeout(GIT_TIMEOUT_SECS);
-    let st = Settings::standard();
+    let mut st = Settings::standard();
+    st.config_path = Some(path.clone());
     eprintln!(
         "groved: machine {:?}, root {}, socket {}",
         cfg.machine.name,

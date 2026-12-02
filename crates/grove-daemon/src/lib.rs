@@ -8,6 +8,7 @@ pub mod discover;
 pub mod ipc;
 pub mod merged;
 pub mod purge;
+pub mod remote;
 #[cfg(test)]
 #[path = "../../../test-support/tmp.rs"]
 mod test_tmp;

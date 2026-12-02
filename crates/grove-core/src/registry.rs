@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 pub struct Registry {
     #[serde(default)]
     pub repos: Vec<Entry>,
+    /// `group/name` of repos auto-clone must leave alone on every machine (`grove forget`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

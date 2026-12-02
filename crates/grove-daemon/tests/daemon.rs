@@ -125,6 +125,7 @@ fn settings(w: &World, machine: &str) -> Settings {
         activity_log: Some(w.base.join(format!("{machine}.jsonl"))),
         remote: "origin".into(),
         visibility_cache: None,
+        config_path: None,
     }
 }
 

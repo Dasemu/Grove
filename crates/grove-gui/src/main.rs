@@ -6,8 +6,10 @@
 
 mod autostart;
 mod bridge;
+mod hub;
 mod instance;
 mod log;
+mod md;
 mod model;
 #[cfg(test)]
 #[path = "../../../test-support/tmp.rs"]
@@ -167,6 +169,17 @@ thread_local! {
         last_launchers: Vec::new(),
         last_providers: Vec::new(),
     });
+}
+
+thread_local! {
+    /// An action waiting for the confirmation dialog (set together with `confirm-text`).
+    static CONFIRM: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Runs `f` once the user accepts the confirmation dialog (the caller sets its text).
+fn ask_confirm(f: Box<dyn FnOnce()>) {
+    ST.with(|st| st.borrow_mut().pending = None);
+    CONFIRM.with(|c| *c.borrow_mut() = Some(f));
 }
 
 fn s(v: &Value, k: &str) -> String {
@@ -428,6 +441,14 @@ fn render(ui: &MainWindow) {
             // Re-setting a combo model would reset its selection: only on change.
             if groups != st.last_groups {
                 ui.set_groups(str_model(&groups));
+                let names: Vec<String> = groups
+                    .iter()
+                    .map(|g| model::group_name(g).to_string())
+                    .collect();
+                hub::set_namespaces(ui, &names);
+                if !st.last_groups.is_empty() {
+                    hub::invalidate();
+                }
                 st.last_groups = groups;
             }
             if providers != st.last_providers {
@@ -569,6 +590,7 @@ fn run_cli(
 /// A config-editing command from Settings: output below the forms, a toast either way.
 fn run_settings_cli(ctx: &Ctx, ui: &MainWindow, args: Vec<String>, done_msg: &'static str) {
     run_cli(ctx, ui, None, args, String::new(), move |ui, ok, text| {
+        hub::invalidate();
         let first = text.lines().next().unwrap_or("").to_string();
         toast(ui, if ok { done_msg } else { &first }, !ok);
         ui.set_settings_out(out(ok, text));
@@ -743,7 +765,23 @@ fn wire(ui: &MainWindow, ctx: &Ctx) {
 
     ui.on_view_changed({
         let c = ctx.clone();
-        move |_| c.core.wake()
+        move |v| {
+            c.core.wake();
+            hub::on_view(&c, &v);
+        }
+    });
+    ui.on_prefill_new({
+        let w = ui.as_weak();
+        move |g| {
+            let Some(ui) = w.upgrade() else { return };
+            if let Some(label) = ui
+                .get_groups()
+                .iter()
+                .find(|l| model::group_name(l) == g.as_str())
+            {
+                ui.set_new_group_value(label);
+            }
+        }
     });
     ui.on_open_repo({
         let w = ui.as_weak();
@@ -970,6 +1008,7 @@ fn wire(ui: &MainWindow, ctx: &Ctx) {
         let w = ui.as_weak();
         move || {
             ST.with(|st| st.borrow_mut().pending = None);
+            CONFIRM.with(|c| c.borrow_mut().take());
             if let Some(ui) = w.upgrade() {
                 ui.set_confirm_text("".into());
             }
@@ -980,6 +1019,10 @@ fn wire(ui: &MainWindow, ctx: &Ctx) {
         move || {
             let Some(ui) = c.weak.upgrade() else { return };
             ui.set_confirm_text("".into());
+            if let Some(f) = CONFIRM.with(|x| x.borrow_mut().take()) {
+                f();
+                return;
+            }
             let Some(args) = ST.with(|st| st.borrow_mut().pending.take()) else {
                 return;
             };
@@ -1105,6 +1148,8 @@ fn wire(ui: &MainWindow, ctx: &Ctx) {
                 vec!["login".into(), provider],
                 format!("{token}\n"),
                 |ui, ok, text| {
+                    hub::invalidate();
+                    toast(ui, text.lines().last().unwrap_or(""), !ok);
                     ui.set_settings_out(out(ok, text));
                 },
             );
@@ -1473,6 +1518,7 @@ fn run() -> Result<()> {
         weak: ui.as_weak(),
     };
     wire(&ui, &ctx);
+    hub::wire(&ui, &ctx, core.bridge.config.clone());
     if let Some(v) = arg("--view") {
         // Start on a given view (`repo:<path>` for a repository); handy for screenshots.
         match v.split_once(':') {
@@ -1483,6 +1529,8 @@ fn run() -> Result<()> {
             _ => ui.set_view(v.into()),
         }
     }
+    // The first view's forge data (the home inbox by default) loads in the background.
+    hub::on_view(&ctx, &ui.get_view());
 
     // Tray actions arrive on the tray's thread.
     let on_action: Arc<dyn Fn(Action) + Send + Sync> = {

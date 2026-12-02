@@ -1,0 +1,2392 @@
+//! The forge client screens (Phase 9): home inbox, projects, namespaces, repository tabs, local
+//! changes and accounts. Forge requests run on short-lived threads through
+//! `grove_providers::forge::Client` (one per provider, cached with its login); results come back
+//! to the UI thread as plain data and are turned into Slint models there.
+
+use crate::{Ctx, MainWindow, md, toast};
+use grove_core::config::{Config, Group};
+use grove_core::git::Git;
+use grove_providers::forge::{self, Client, FileDiff, ReviewEvent};
+use grove_providers::{token, url, workflow};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::{
+    AccountRow, ChangeRow, CheckRow, CommitRow, DiffLine, EntryRow, FileView, Hub, InboxRow,
+    ItemRow, JobRow, MdLine, NsInfo, Out, Post, RepoCard, RunRow,
+};
+
+/// Lines shown per file in a diff, and of a file or a job log.
+const DIFF_LINES: usize = 400;
+const FILE_LINES: usize = 3000;
+const LOG_BYTES: usize = 300_000;
+/// Projects older than this are listed again on the next visit.
+const PROJECTS_TTL: Duration = Duration::from_secs(120);
+const ALL: &str = "All namespaces";
+
+// ---------- connections ----------
+
+pub struct Conn {
+    pub client: Client,
+    pub login: String,
+    pub source: String,
+}
+
+fn conns() -> &'static Mutex<HashMap<String, Arc<Conn>>> {
+    static C: OnceLock<Mutex<HashMap<String, Arc<Conn>>>> = OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+/// The connected client of provider `pid` (cached for the session; dropped on a config change).
+fn conn(cfg: &Config, pid: &str) -> anyhow::Result<Arc<Conn>> {
+    if let Some(c) = conns().lock().unwrap().get(pid) {
+        return Ok(c.clone());
+    }
+    let pc = cfg
+        .providers
+        .get(pid)
+        .ok_or_else(|| anyhow::anyhow!("provider {pid:?} is not in the config"))?;
+    let (tok, src) = token::resolve(pid, pc)?;
+    let client = Client::new(pc, tok);
+    let login = client.account()?.login;
+    let c = Arc::new(Conn {
+        client,
+        login,
+        source: match src {
+            token::Source::Grove => "grove (keyring or GROVE_TOKEN_*)".into(),
+            token::Source::Tea => "tea login".into(),
+            token::Source::Gh => "gh auth".into(),
+        },
+    });
+    conns().lock().unwrap().insert(pid.to_string(), c.clone());
+    Ok(c)
+}
+
+// ---------- plain data (built on worker threads) ----------
+
+#[derive(Clone, Debug, Default)]
+struct Project {
+    pid: String,
+    group: String,
+    owner: String,
+    name: String,
+    description: String,
+    private: bool,
+    updated_at: String,
+    path: Option<PathBuf>,
+    flags: Vec<&'static str>,
+    issues: u64,
+    url: String,
+    default_branch: String,
+}
+
+impl Project {
+    fn key(&self) -> String {
+        format!("{}|{}|{}|{}", self.pid, self.owner, self.name, self.group)
+    }
+}
+
+/// Where a repository is: provider, owner, name, group, local path.
+#[derive(Clone, Debug, Default)]
+struct Target {
+    pid: String,
+    owner: String,
+    name: String,
+    path: Option<PathBuf>,
+    default_branch: String,
+}
+
+fn parse_key(key: &str) -> Option<(String, String, String, String)> {
+    let mut it = key.splitn(4, '|');
+    Some((
+        it.next()?.to_string(),
+        it.next()?.to_string(),
+        it.next()?.to_string(),
+        it.next().unwrap_or_default().to_string(),
+    ))
+}
+
+/// UI-thread state of the forge screens.
+#[derive(Default)]
+struct HubState {
+    config_path: Option<PathBuf>,
+    projects: Vec<Project>,
+    projects_at: Option<Instant>,
+    inbox: Vec<(forge::InboxItem, String, String)>,
+    target: Option<Target>,
+    pr: u64,
+    pr_head_sha: String,
+    issue: u64,
+    run: u64,
+    changes: Vec<(String, String, bool)>,
+    wts: Vec<(String, PathBuf)>,
+    busy: u32,
+}
+
+thread_local! {
+    static HS: RefCell<HubState> = RefCell::new(HubState::default());
+}
+
+/// Bumped whenever the view or the repository changes, so late answers are dropped.
+static GEN: AtomicU64 = AtomicU64::new(0);
+
+fn bump() -> u64 {
+    GEN.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+fn current() -> u64 {
+    GEN.load(Ordering::SeqCst)
+}
+
+fn load_config() -> anyhow::Result<Config> {
+    let p = HS
+        .with(|h| h.borrow().config_path.clone())
+        .or_else(Config::default_path)
+        .ok_or_else(|| anyhow::anyhow!("cannot determine the config path"))?;
+    Ok(Config::load(&p)?)
+}
+
+/// Runs `work` on a thread and `done` on the UI thread with its result, unless the screen
+/// changed in between (`epoch_id` no longer current).
+fn bg<T: Send + 'static>(
+    weak: &Weak<MainWindow>,
+    epoch_id: u64,
+    work: impl FnOnce(&Config) -> anyhow::Result<T> + Send + 'static,
+    done: impl FnOnce(&MainWindow, anyhow::Result<T>) + Send + 'static,
+) {
+    let cfg = match load_config() {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<Hub>().set_error(format!("{e:#}").into());
+            }
+            return;
+        }
+    };
+    busy(weak, 1);
+    let weak = weak.clone();
+    std::thread::spawn(move || {
+        let r = work(&cfg);
+        let _ = slint::invoke_from_event_loop(move || {
+            busy(&weak, -1);
+            if epoch_id != current() {
+                return;
+            }
+            if let Some(ui) = weak.upgrade() {
+                done(&ui, r);
+            }
+        });
+    });
+}
+
+fn busy(weak: &Weak<MainWindow>, d: i32) {
+    let n = HS.with(|h| {
+        let mut h = h.borrow_mut();
+        h.busy = (h.busy as i32 + d).max(0) as u32;
+        h.busy
+    });
+    if let Some(ui) = weak.upgrade() {
+        ui.global::<Hub>().set_loading(n > 0);
+    }
+}
+
+fn err_text(e: &anyhow::Error) -> SharedString {
+    let t = format!("{e:#}");
+    t.lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(240)
+        .collect::<String>()
+        .into()
+}
+
+// ---------- formatting ----------
+
+/// Seconds since the epoch of an RFC 3339 time (`2026-11-30T12:34:56Z`, `...+01:00`).
+pub fn epoch(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 19 {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (y, mo, d, h, mi, se) = (
+        n(0..4)?,
+        n(5..7)?,
+        n(8..10)?,
+        n(11..13)?,
+        n(14..16)?,
+        n(17..19)?,
+    );
+    // Days from civil (Howard Hinnant).
+    let y2 = if mo <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let mut t = days * 86_400 + h * 3600 + mi * 60 + se;
+    // Offset: skip fractional seconds, then `Z` or `±hh:mm`.
+    let rest = &s[19..];
+    let rest = rest.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    if let Some(sign) = rest.chars().next().filter(|c| *c == '+' || *c == '-') {
+        let oh: i64 = rest.get(1..3)?.parse().ok()?;
+        let om: i64 = rest.get(4..6).and_then(|x| x.parse().ok()).unwrap_or(0);
+        let off = oh * 3600 + om * 60;
+        t -= if sign == '+' { off } else { -off };
+    }
+    Some(t)
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// "5 min ago", "3 h ago", "2 days ago", or the date.
+pub fn ago(s: &str) -> String {
+    let Some(t) = epoch(s) else {
+        return s.to_string();
+    };
+    let d = (now() - t).max(0);
+    match d {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", d / 60),
+        3600..=86_399 => format!("{} h ago", d / 3600),
+        86_400..=2_591_999 => format!("{} days ago", d / 86_400),
+        _ => s.get(0..10).unwrap_or(s).to_string(),
+    }
+}
+
+fn md_model(text: &str) -> ModelRc<MdLine> {
+    let lines: Vec<MdLine> = md::render(text, md::WRAP)
+        .into_iter()
+        .map(|l| MdLine {
+            kind: l.kind.into(),
+            text: l.text.into(),
+        })
+        .collect();
+    ModelRc::from(Rc::new(VecModel::from(lines)))
+}
+
+fn diff_lines(patch: &str) -> Vec<DiffLine> {
+    let all: Vec<&str> = patch.lines().collect();
+    let mut out: Vec<DiffLine> = all
+        .iter()
+        .take(DIFF_LINES)
+        .map(|l| DiffLine {
+            kind: match l.chars().next() {
+                Some('+') => "add",
+                Some('-') => "del",
+                Some('@') => "hunk",
+                _ => "ctx",
+            }
+            .into(),
+            text: l.replace('\t', "    ").into(),
+        })
+        .collect();
+    if all.len() > DIFF_LINES {
+        out.push(DiffLine {
+            kind: "note".into(),
+            text: format!(
+                "… {} more lines (open in the browser for the rest)",
+                all.len() - DIFF_LINES
+            )
+            .into(),
+        });
+    }
+    out
+}
+
+fn files_model(files: &[FileDiff]) -> ModelRc<FileView> {
+    let v: Vec<FileView> = files
+        .iter()
+        .map(|f| FileView {
+            path: f.path.clone().into(),
+            status: f.status.clone().into(),
+            stats: format!("+{} −{}", f.additions, f.deletions).into(),
+            lines: ModelRc::from(Rc::new(VecModel::from(if f.patch.is_empty() {
+                vec![DiffLine {
+                    kind: "note".into(),
+                    text: "(no textual diff: binary or too large)".into(),
+                }]
+            } else {
+                diff_lines(&f.patch)
+            }))),
+        })
+        .collect();
+    ModelRc::from(Rc::new(VecModel::from(v)))
+}
+
+fn text_lines(text: &str, numbered: bool) -> ModelRc<DiffLine> {
+    let all: Vec<&str> = text.lines().collect();
+    let skip = if numbered {
+        0
+    } else {
+        all.len().saturating_sub(FILE_LINES)
+    };
+    let mut v: Vec<DiffLine> = Vec::new();
+    if skip > 0 {
+        v.push(DiffLine {
+            kind: "note".into(),
+            text: format!("… {skip} earlier lines not shown").into(),
+        });
+    }
+    for (i, l) in all.iter().enumerate().skip(skip).take(FILE_LINES) {
+        let l = l.replace('\t', "    ");
+        v.push(DiffLine {
+            kind: "ctx".into(),
+            text: if numbered {
+                format!("{:>5}  {l}", i + 1).into()
+            } else {
+                l.into()
+            },
+        });
+    }
+    if numbered && all.len() > FILE_LINES {
+        v.push(DiffLine {
+            kind: "note".into(),
+            text: format!("… {} more lines", all.len() - FILE_LINES).into(),
+        });
+    }
+    ModelRc::from(Rc::new(VecModel::from(v)))
+}
+
+fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
+    ModelRc::from(Rc::new(VecModel::from(v)))
+}
+
+fn size_text(n: u64) -> String {
+    match n {
+        0 => String::new(),
+        1..=1023 => format!("{n} B"),
+        1024..=1_048_575 => format!("{:.1} KB", n as f64 / 1024.0),
+        _ => format!("{:.1} MB", n as f64 / 1_048_576.0),
+    }
+}
+
+fn card(p: &Project) -> RepoCard {
+    RepoCard {
+        key: p.key().into(),
+        group: p.group.clone().into(),
+        owner: p.owner.clone().into(),
+        name: p.name.clone().into(),
+        description: p.description.clone().into(),
+        visibility: if p.private { "private" } else { "public" }.into(),
+        updated: if p.updated_at.is_empty() {
+            "–".into()
+        } else {
+            ago(&p.updated_at).into()
+        },
+        local: p.path.is_some(),
+        path: p
+            .path
+            .as_ref()
+            .map(|x| x.display().to_string())
+            .unwrap_or_default()
+            .into(),
+        flags: p.flags.join(", ").into(),
+        issues: p.issues as i32,
+        url: p.url.clone().into(),
+        default_branch: p.default_branch.clone().into(),
+    }
+}
+
+// ---------- discovery: which repos exist where ----------
+
+/// The provider routes of a group: (provider id, visibility filter).
+fn sides(grp: &Group) -> Vec<(String, Option<bool>)> {
+    match &grp.public {
+        Some(p) => vec![
+            (grp.primary.clone(), Some(true)),
+            (p.primary.clone(), Some(false)),
+        ],
+        None => vec![(grp.primary.clone(), None)],
+    }
+}
+
+/// The configured provider whose host `u` is on, and owner/name from the URL.
+fn locate_url(cfg: &Config, u: &str) -> Option<(String, String, String)> {
+    let host = url::url_host(u)?;
+    let (pid, _) = cfg
+        .providers
+        .iter()
+        .find(|(_, p)| url::provider_host(p).eq_ignore_ascii_case(&host))?;
+    let (o, n) = url::owner_and_name(u)?;
+    Some((pid.clone(), o, n))
+}
+
+fn origin_of(dir: &Path) -> Option<String> {
+    Git::new(dir.join(".bare"))
+        .probe(&["config", "--get", "remote.origin.url"])
+        .ok()
+        .flatten()
+}
+
+/// Every repo of every group: listed on the forges (in parallel per route) and found on disk.
+fn list_projects(cfg: &Config) -> (Vec<Project>, Vec<String>) {
+    let root = cfg.root_path();
+    let mut errors = Vec::new();
+    let jobs: Vec<(Group, String, Option<bool>)> = cfg
+        .groups
+        .iter()
+        .flat_map(|g| sides(g).into_iter().map(move |(p, v)| (g.clone(), p, v)))
+        .collect();
+    let results: Vec<(Group, anyhow::Result<Vec<Project>>)> = std::thread::scope(|sc| {
+        let hs: Vec<_> = jobs
+            .iter()
+            .map(|(g, pid, vis)| {
+                sc.spawn(move || {
+                    let r = (|| {
+                        let c = conn(cfg, pid)?;
+                        let owner = g.owner(pid).unwrap_or(&c.login).to_string();
+                        let repos = c.client.owner_repos(&owner, &c.login)?;
+                        Ok(repos
+                            .into_iter()
+                            .filter(|r| vis.is_none_or(|p| r.private == p))
+                            .map(|r| {
+                                let mut flags = Vec::new();
+                                if r.archived {
+                                    flags.push("archived");
+                                }
+                                if r.fork {
+                                    flags.push("fork");
+                                }
+                                if r.mirror {
+                                    flags.push("mirror");
+                                }
+                                if r.empty {
+                                    flags.push("empty");
+                                }
+                                Project {
+                                    pid: pid.clone(),
+                                    group: g.name.clone(),
+                                    owner: r.owner,
+                                    name: r.name,
+                                    description: r.description,
+                                    private: r.private,
+                                    updated_at: r.updated_at,
+                                    path: None,
+                                    flags,
+                                    issues: r.open_issues,
+                                    url: r.url,
+                                    default_branch: r.default_branch,
+                                }
+                            })
+                            .collect())
+                    })();
+                    (g.clone(), r)
+                })
+            })
+            .collect();
+        hs.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    let mut out: Vec<Project> = Vec::new();
+    for (g, r) in results {
+        match r {
+            Ok(v) => out.extend(v),
+            Err(e) => errors.push(format!("{}: {e:#}", g.name)),
+        }
+    }
+    // Local side: mark what is on disk, add what the forges did not list.
+    for g in &cfg.groups {
+        let gdir = root.join(&g.name);
+        let Ok(rd) = std::fs::read_dir(&gdir) else {
+            continue;
+        };
+        for e in rd.filter_map(Result::ok) {
+            let dir = e.path();
+            if !dir.join(".bare").is_dir() {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            let origin = origin_of(&dir);
+            let located = origin.as_deref().and_then(|u| locate_url(cfg, u));
+            let hit = out.iter_mut().find(|p| {
+                p.group == g.name
+                    && (p.name.eq_ignore_ascii_case(&name)
+                        || located.as_ref().is_some_and(|(_, o, n)| {
+                            p.owner.eq_ignore_ascii_case(o) && p.name.eq_ignore_ascii_case(n)
+                        }))
+            });
+            match hit {
+                Some(p) => p.path = Some(dir),
+                None => {
+                    let (pid, owner, rname) =
+                        located.unwrap_or_else(|| (g.primary.clone(), String::new(), name.clone()));
+                    let mtime = std::fs::metadata(dir.join(".bare"))
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| rfc3339(d.as_secs() as i64))
+                        .unwrap_or_default();
+                    out.push(Project {
+                        pid,
+                        group: g.name.clone(),
+                        owner,
+                        name: rname,
+                        description: "(only on this machine)".into(),
+                        private: true,
+                        updated_at: mtime,
+                        path: Some(dir),
+                        flags: vec!["local only"],
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    (out, errors)
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ` for epoch seconds.
+fn rfc3339(t: i64) -> String {
+    let days = t.div_euclid(86_400);
+    let secs = t.rem_euclid(86_400);
+    // Civil from days (Howard Hinnant).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    )
+}
+
+/// Open items needing attention, per provider used by a group, tagged with (provider, group).
+fn list_inbox(
+    cfg: &Config,
+    projects: &[Project],
+) -> (Vec<(forge::InboxItem, String, String)>, Vec<String>) {
+    let mut per: HashMap<String, Vec<String>> = HashMap::new();
+    for g in &cfg.groups {
+        for (pid, _) in sides(g) {
+            let e = per.entry(pid.clone()).or_default();
+            if let Some(o) = g.owner(&pid)
+                && !e.iter().any(|x| x.eq_ignore_ascii_case(o))
+            {
+                e.push(o.to_string());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut errors = Vec::new();
+    let results: Vec<(String, anyhow::Result<Vec<forge::InboxItem>>)> = std::thread::scope(|sc| {
+        let hs: Vec<_> = per
+            .iter()
+            .map(|(pid, owners)| {
+                sc.spawn(move || {
+                    let r = (|| {
+                        let c = conn(cfg, pid)?;
+                        let mut owners = owners.clone();
+                        // Groups without an owner use the login itself.
+                        if !owners.iter().any(|o| o.eq_ignore_ascii_case(&c.login)) {
+                            owners.push(c.login.clone());
+                        }
+                        Ok(c.client.inbox(&c.login, &owners)?)
+                    })();
+                    (pid.clone(), r)
+                })
+            })
+            .collect();
+        hs.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    for (pid, r) in results {
+        match r {
+            Ok(items) => {
+                for i in items {
+                    let group = projects
+                        .iter()
+                        .find(|p| {
+                            p.pid == pid
+                                && p.owner.eq_ignore_ascii_case(&i.owner)
+                                && p.name.eq_ignore_ascii_case(&i.repo)
+                        })
+                        .map(|p| p.group.clone())
+                        .unwrap_or_default();
+                    out.push((i, pid.clone(), group));
+                }
+            }
+            Err(e) => errors.push(format!("{pid}: {e:#}")),
+        }
+    }
+    out.sort_by(|a, b| b.0.updated_at.cmp(&a.0.updated_at));
+    (out, errors)
+}
+
+fn inbox_rows(
+    items: &[(forge::InboxItem, String, String)],
+    group: Option<&str>,
+) -> ModelRc<InboxRow> {
+    model(
+        items
+            .iter()
+            .filter(|(_, _, g)| group.is_none_or(|w| g == w))
+            .map(|(i, pid, g)| InboxRow {
+                key: format!("{pid}|{}|{}|{g}", i.owner, i.repo).into(),
+                repo: if g.is_empty() {
+                    format!("{}/{}", i.owner, i.repo)
+                } else {
+                    format!("{g} / {}", i.repo)
+                }
+                .into(),
+                number: i.number as i32,
+                title: i.title.clone().into(),
+                is_pull: i.is_pull,
+                author: i.author.clone().into(),
+                updated: ago(&i.updated_at).into(),
+                reason: i.reason.clone().into(),
+                url: i.url.clone().into(),
+            })
+            .collect(),
+    )
+}
+
+// ---------- screens ----------
+
+fn set_projects(ui: &MainWindow) {
+    let hub = ui.global::<Hub>();
+    let filter = hub.get_projects_filter().to_lowercase();
+    let ns = hub.get_projects_ns().to_string();
+    HS.with(|h| {
+        let h = h.borrow();
+        let rows: Vec<RepoCard> = h
+            .projects
+            .iter()
+            .filter(|p| ns == ALL || ns.is_empty() || p.group == ns)
+            .filter(|p| {
+                filter.is_empty()
+                    || p.name.to_lowercase().contains(&filter)
+                    || p.description.to_lowercase().contains(&filter)
+            })
+            .map(card)
+            .collect();
+        hub.set_projects(model(rows));
+        let recent: Vec<RepoCard> = h.projects.iter().take(10).map(card).collect();
+        hub.set_recent(model(recent));
+        let ns_name = hub.get_ns().name.to_string();
+        hub.set_ns_repos(model(
+            h.projects
+                .iter()
+                .filter(|p| p.group == ns_name)
+                .map(card)
+                .collect(),
+        ));
+        hub.set_inbox(inbox_rows(&h.inbox, None));
+        hub.set_ns_inbox(inbox_rows(&h.inbox, Some(&ns_name)));
+    });
+}
+
+/// Lists projects (cached for a while unless `force`) and, with `inbox`, the open items.
+fn refresh(ctx: &Ctx, force: bool, inbox: bool) {
+    let Some(ui) = ctx.weak.upgrade() else { return };
+    let fresh = HS.with(|h| {
+        let h = h.borrow();
+        h.projects_at.is_some_and(|t| t.elapsed() < PROJECTS_TTL)
+    });
+    if fresh && !force && !inbox {
+        set_projects(&ui);
+        return;
+    }
+    let cached: Vec<Project> = HS.with(|h| h.borrow().projects.clone());
+    let reuse = fresh && !force;
+    let hub = ui.global::<Hub>();
+    hub.set_error("".into());
+    let epoch_id = current();
+    bg(
+        &ctx.weak,
+        epoch_id,
+        move |cfg| {
+            let (projects, mut errors) = if reuse {
+                (cached, Vec::new())
+            } else {
+                list_projects(cfg)
+            };
+            let (items, e2) = if inbox {
+                list_inbox(cfg, &projects)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            errors.extend(e2);
+            Ok((projects, items, errors))
+        },
+        move |ui, r| {
+            let hub = ui.global::<Hub>();
+            match r {
+                Ok((projects, items, errors)) => {
+                    HS.with(|h| {
+                        let mut h = h.borrow_mut();
+                        h.projects = projects;
+                        h.projects_at = Some(Instant::now());
+                        if inbox {
+                            h.inbox = items;
+                        }
+                    });
+                    let note: SharedString = if errors.is_empty() {
+                        "".into()
+                    } else {
+                        format!("Some forges could not be reached: {}", errors.join("; ")).into()
+                    };
+                    hub.set_home_note(note.clone());
+                    hub.set_projects_note(note);
+                    set_projects(ui);
+                }
+                Err(e) => hub.set_error(err_text(&e)),
+            }
+        },
+    );
+}
+
+fn set_ns_info(ui: &MainWindow, cfg: &Config, name: &str) {
+    let Some(g) = cfg.groups.iter().find(|g| g.name == name) else {
+        return;
+    };
+    let route = |p: &str, m: &[String]| {
+        if m.is_empty() {
+            p.to_string()
+        } else {
+            format!("{p}, mirrored to {}", m.join(", "))
+        }
+    };
+    let owner = if g.owners.is_empty() {
+        "your account".to_string()
+    } else {
+        g.owners
+            .iter()
+            .map(|(p, o)| format!("{o} on {p}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    ui.global::<Hub>().set_ns(NsInfo {
+        name: g.name.clone().into(),
+        path: cfg.root_path().join(&g.name).display().to_string().into(),
+        route: route(&g.primary, &g.mirror_to).into(),
+        owner: owner.into(),
+        public_route: g
+            .public
+            .as_ref()
+            .map(|r| route(&r.primary, &r.mirror_to))
+            .unwrap_or_else(|| "same as private".into())
+            .into(),
+        template: g
+            .template
+            .clone()
+            .or(cfg.sync.template.clone())
+            .unwrap_or_else(|| "none".into())
+            .into(),
+        auto_clone: if workflow::auto_clone_on(cfg, g) {
+            "on"
+        } else {
+            "off"
+        }
+        .into(),
+        snapshots: format!("{:?}", g.snapshots.unwrap_or(cfg.sync.snapshots))
+            .to_lowercase()
+            .into(),
+    });
+}
+
+fn open_ns(ctx: &Ctx, name: &str) {
+    let Some(ui) = ctx.weak.upgrade() else { return };
+    bump();
+    let name = crate::model::group_name(name).to_string();
+    match load_config() {
+        Ok(cfg) => set_ns_info(&ui, &cfg, &name),
+        Err(e) => ui.global::<Hub>().set_error(err_text(&e)),
+    }
+    ui.set_view("ns".into());
+    set_projects(&ui);
+    refresh(ctx, false, true);
+}
+
+/// Opens a repository by key (`pid|owner|name|group`).
+fn open_repo(ctx: &Ctx, key: &str, tab: &str) {
+    let Some(ui) = ctx.weak.upgrade() else { return };
+    let Some((pid, owner, name, group)) = parse_key(key) else {
+        return;
+    };
+    bump();
+    let found = HS.with(|h| {
+        h.borrow()
+            .projects
+            .iter()
+            .find(|p| {
+                p.pid == pid
+                    && p.owner.eq_ignore_ascii_case(&owner)
+                    && p.name.eq_ignore_ascii_case(&name)
+            })
+            .cloned()
+    });
+    let p = found.unwrap_or_else(|| {
+        // From the inbox, before projects were listed: look on disk.
+        let path = load_config().ok().and_then(|cfg| {
+            let d = cfg.root_path().join(&group).join(&name);
+            d.join(".bare").is_dir().then_some(d)
+        });
+        Project {
+            pid: pid.clone(),
+            group: group.clone(),
+            owner: owner.clone(),
+            name: name.clone(),
+            path,
+            ..Default::default()
+        }
+    });
+    let hub = ui.global::<Hub>();
+    hub.set_repo(card(&p));
+    hub.set_error("".into());
+    hub.set_tab(tab.into());
+    hub.set_pr_open(false);
+    hub.set_issue_open(false);
+    hub.set_run_open(false);
+    hub.set_commit_open(false);
+    hub.set_new_pr_form(false);
+    hub.set_new_issue_form(false);
+    hub.set_branches(model(vec![]));
+    hub.set_branch(p.default_branch.clone().into());
+    hub.set_code_path("".into());
+    hub.set_file_name("".into());
+    hub.set_entries(model(vec![]));
+    hub.set_readme(model(vec![]));
+    hub.set_action_out(Out {
+        text: "".into(),
+        ok: true,
+    });
+    hub.set_local_out(Out {
+        text: "".into(),
+        ok: true,
+    });
+    HS.with(|h| {
+        h.borrow_mut().target = Some(Target {
+            pid,
+            owner,
+            name,
+            path: p.path.clone(),
+            default_branch: p.default_branch.clone(),
+        })
+    });
+    ui.set_view("frepo".into());
+    load_branches(ctx);
+    load_tab(ctx, tab);
+}
+
+fn target() -> Option<Target> {
+    HS.with(|h| h.borrow().target.clone())
+}
+
+fn load_branches(ctx: &Ctx) {
+    let Some(t) = target() else { return };
+    let epoch_id = current();
+    bg(
+        &ctx.weak,
+        epoch_id,
+        move |cfg| {
+            let c = conn(cfg, &t.pid)?;
+            let info = c.client.repo(&t.owner, &t.name).ok();
+            let mut b = c.client.branches(&t.owner, &t.name)?;
+            let def = info
+                .as_ref()
+                .map(|i| i.default_branch.clone())
+                .unwrap_or(t.default_branch.clone());
+            b.sort_by_key(|x| (x != &def, x.clone()));
+            Ok((b, def, info))
+        },
+        |ui, r| {
+            let hub = ui.global::<Hub>();
+            if let Ok((b, def, info)) = r {
+                if let Some(i) = info {
+                    let mut c = hub.get_repo();
+                    if c.description.is_empty() {
+                        c.description = i.description.into();
+                    }
+                    c.url = i.url.into();
+                    c.default_branch = def.clone().into();
+                    c.visibility = if i.private { "private" } else { "public" }.into();
+                    hub.set_repo(c);
+                }
+                HS.with(|h| {
+                    if let Some(t) = h.borrow_mut().target.as_mut() {
+                        t.default_branch = def.clone();
+                    }
+                });
+                if hub.get_branch().is_empty()
+                    || !b.iter().any(|x| x.as_str() == hub.get_branch().as_str())
+                {
+                    hub.set_branch(def.into());
+                }
+                hub.set_branches(model(b.into_iter().map(SharedString::from).collect()));
+            }
+        },
+    );
+}
+
+fn load_tab(ctx: &Ctx, tab: &str) {
+    match tab {
+        "code" => load_tree(ctx, ""),
+        "commits" => load_commits(ctx),
+        "pulls" => load_pulls(ctx),
+        "issues" => load_issues(ctx),
+        "actions" => load_runs(ctx),
+        "local" => load_local(ctx),
+        _ => {}
+    }
+}
+
+fn branch(ui: &MainWindow) -> String {
+    let b = ui.global::<Hub>().get_branch().to_string();
+    if b.is_empty() {
+        target()
+            .map(|t| t.default_branch)
+            .unwrap_or_else(|| "main".into())
+    } else {
+        b
+    }
+}
+
+fn load_tree(ctx: &Ctx, path: &str) {
+    let (Some(ui), Some(t)) = (ctx.weak.upgrade(), target()) else {
+        return;
+    };
+    let rev = branch(&ui);
+    let path = path.to_string();
+    let hub = ui.global::<Hub>();
+    hub.set_code_path(path.clone().into());
+    hub.set_file_name("".into());
+    let epoch_id = bump();
+    bg(
+        &ctx.weak,
+        epoch_id,
+        move |cfg| {
+            let c = conn(cfg, &t.pid)?;
+            let entries = c.client.tree(&t.owner, &t.name, &rev, &path)?;
+            let readme = if path.is_empty() {
+                let e = entries
+                    .iter()
+                    .find(|e| e.kind == "file" && e.name.to_lowercase().starts_with("readme"));
+                match e {
+                    Some(e) => Some((
+                        e.name.clone(),
+                        c.client.file(&t.owner, &t.name, &rev, &e.path)?,
+                    )),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            Ok((entries, readme))
+        },
+        |ui, r| {
+            let hub = ui.global::<Hub>();
+            match r {
+                Ok((entries, readme)) => {
+                    hub.set_error("".into());
+                    hub.set_entries(model(
+                        entries
+                            .into_iter()
+                            .map(|e| EntryRow {
+                                name: e.name.into(),
+                                path: e.path.into(),
+                                kind: e.kind.into(),
+                                size: size_text(e.size).into(),
+                            })
+                            .collect(),
+                    ));
+                    match readme {
+                        Some((n, text)) => {
+                            hub.set_readme_name(n.into());
+                            hub.set_readme(md_model(&text));
+                        }
+                        None => {
+                            hub.set_readme_name("".into());
+                            hub.set_readme(model(vec![]));
+                        }
+                    }
+                }
+                Err(e) => {
+                    hub.set_entries(model(vec![]));
+                    hub.set_readme(model(vec![]));
+                    hub.set_error(err_text(&e));
+                }
+            }
+        },
+    );
+}
+
+fn open_file(ctx: &Ctx, path: &str) {
+    let (Some(ui), Some(t)) = (ctx.weak.upgrade(), target()) else {
+        return;
+    };
+    let rev = branch(&ui);
+    let path = path.to_string();
+    let epoch_id = bump();
+    bg(
+        &ctx.weak,
+        epoch_id,
+        move |cfg| {
+            let c = conn(cfg, &t.pid)?;
+            Ok((path.clone(), c.client.file(&t.owner, &t.name, &rev, &path)?))
+        },
+        |ui, r| {
+            let hub = ui.global::<Hub>();
+            match r {
+                Ok((path, text)) => {
+                    hub.set_file_name(path.into());
+                    hub.set_file_lines(text_lines(&text, true));
+                }
+                Err(e) => hub.set_error(err_text(&e)),
+            }
+        },
+    );
+}
+
+fn commit_rows(v: Vec<forge::Commit>) -> ModelRc<CommitRow> {
+    model(
+        v.into_iter()
+            .map(|c| CommitRow {
+                short: c.sha.chars().take(8).collect::<String>().into(),
+                sha: c.sha.into(),
+                title: c.title.into(),
+                author: c.author.into(),
+                date: ago(&c.date).into(),
+            })
+            .collect(),
+    )
+}
+
+fn load_commits(ctx: &Ctx) {
+    let (Some(ui), Some(t)) = (ctx.weak.upgrade(), target()) else {
+        return;
+    };
+    let rev = branch(&ui);
+    let epoch_id = bump();
+    bg(
+        &ctx.weak,
+        epoch_id,
+        move |cfg| Ok(conn(cfg, &t.pid)?.client.commits(&t.owner, &t.name, &rev)?),
+        |ui, r| {
+            let hub = ui.global::<Hub>();
+            match r {
+                Ok(v) => {
+                    hub.set_error("".into());
+                    hub.set_commits(commit_rows(v));
+                }
+                Err(e) => hub.set_error(err_text(&e)),
+            }
+        },
+    );
+}
+
+fn open_commit(ctx: &Ctx, sha: &str) {
+    let (Some(ui), Some(t)) = (ctx.weak.upgrade(), target()) else {
+        return;
+    };
+    let hub = ui.global::<Hub>();
+    let row = hub.get_commits().iter().find(|c| c.sha.as_str() == sha);
+    let Some(row) = row else { return };
+    hub.set_commit(row.clone());
+    hub.set_commit_open(true);
+    hub.set_commit_files(model(vec![]));
+    hub.set_commit_msg(md_model(&row.title));
+    let sha = sha.to_string();
+    let epoch_id = bump();
+    bg(
+        &ctx.weak,
+        epoch_id,
+        move |cfg| {
+            let c = conn(cfg, &t.pid)?;
+            let msg = c
+                .client
+                .commits(&t.owner, &t.name, &sha)
+                .ok()
+                .and_then(|v| v.into_iter().next())
+                .map(|c| c.message)
+                .unwrap_or_default();
+            Ok((msg, c.client.commit_diff(&t.owner, &t.name, &sha)?))
+        },
+        |ui, r| {
+            let hub = ui.global::<Hub>();
+            match r {
+                Ok((msg, files)) => {
+                    if !msg.is_empty() {
+                        // Commit messages are plain text: keep their lines.
+                        hub.set_commit_msg(model(
+                            msg.lines()
+                                .map(|l| MdLine {
+                                    kind: "p".into(),
+                                    text: l.into(),
+                                })
+                                .collect(),
+                        ));
+                    }
+                    hub.set_commit_files(files_model(&files));
+                }
+                Err(e) => hub.set_error(err_text(&e)),
+            }
+        },
+    );
+}
+
+fn pull_row(p: &forge::Pull) -> ItemRow {
+    let mut meta = format!("{} → {}", p.head, p.base);
+    if p.draft {
+        meta.push_str(" · draft");
+    }
+    if p.comments > 0 {
+        meta.push_str(&format!(" · {} comments", p.comments));
+    }
+    ItemRow {
+        number: p.number as i32,
+        title: p.title.clone().into(),
+        author: p.author.clone().into(),
+        state: p.state.clone().into(),
+        updated: ago(&p.updated_at).into(),
+        meta: meta.into(),
+        url: p.url.clone().into(),
+    }
+}
+
+fn issue_row(i: &forge::Issue) -> ItemRow {
+    let mut meta = Vec::new();
+    if !i.labels.is_empty() {
+        meta.push(i.labels.join(", "));
+    }
+    if !i.assignees.is_empty() {
+        meta.push(format!("assigned to {}", i.assignees.join(", ")));
+    }
+    if i.comments > 0 {
+        meta.push(format!("{} comments", i.comments));
+    }
+    ItemRow {
+        number: i.number as i32,
+        title: i.title.clone().into(),
+        author: i.author.clone().into(),
+        state: i.state.clone().into(),
+        updated: ago(&i.updated_at).into(),
+        meta: meta.join(" · ").into(),
+        url: i.url.clone().into(),
+    }
+}
+
+fn load_pulls(ctx: &Ctx) {
+    let (Some(ui), Some(t)) = (ctx.weak.upgrade(), target()) else {
+        return;
+    };
+    let state = ui.global::<Hub>().get_pr_state().to_string();
+    let epoch_id = bump();
+    bg(
+        &ctx.weak,
+        epoch_id,
+        move |cfg| Ok(conn(cfg, &t.pid)?.client.pulls(&t.owner, &t.name, &state)?),
+        |ui, r| {
+            let hub = ui.global::<Hub>();
+            match r {
+                Ok(v) => {
+                    hub.set_error("".into());
+                    hub.set_pulls(model(v.iter().map(pull_row).collect()));
+                }
+                Err(e) => hub.set_error(err_text(&e)),
+            }
+        },
+    );
+}
+
+fn posts(mut v: Vec<forge::Comment>) -> ModelRc<Post> {
+    v.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    model(
+        v.into_iter()
+            .filter(|c| !c.body.trim().is_empty() || !c.review.is_empty())
+            .map(|c| Post {
+                author: c.author.into(),
+                date: ago(&c.created_at).into(),
+                review: c.review.into(),
+                lines: md_model(&c.body),
+            })
+            .collect(),
+    )
+}
+
+fn open_pr(ctx: &Ctx, n: u64) {
+    let (Some(ui), Some(t)) = (ctx.weak.upgrade(), target()) else {
+        return;
+    };
+    let hub = ui.global::<Hub>();
+    hub.set_tab("pulls".into());
+    hub.set_pr_open(true);
+    hub.set_new_pr_form(false);
+    hub.set_pr_tab("conversation".into());
+    hub.set_pr_files(model(vec![]));
+    hub.set_pr_commits(model(vec![]));
+    hub.set_pr_checks(model(vec![]));
+    hub.set_pr_posts(model(vec![]));
+    hub.set_pr_body(model(vec![]));
+    hub.set_action_out(Out {
+        text: "".into(),
+        ok: true,
+    });
+    HS.with(|h| h.borrow_mut().pr = n);
+    let epoch_id = bump();
+    bg(
+        &ctx.weak,
+        epoch_id,
+        move |cfg| {
+            let c = conn(cfg, &t.pid)?;
+            let p = c.client.pull_detail(&t.owner, &t.name, n)?;
+            let mut talk = c.client.comments(&t.owner, &t.name, n)?;
+            talk.extend(c.client.reviews(&t.owner, &t.name, n).unwrap_or_default());
+            Ok((p, talk))
+        },
+        |ui, r| {
+            let hub = ui.global::<Hub>();
+            match r {
+                Ok((p, talk)) => {
+                    let mut row = pull_row(&p);
+                    row.meta = match p.mergeable {
+                        Some(true) => "The forge reports no conflicts with the base branch.",
+                        Some(false) => "The forge reports conflicts (or a failing requirement): merging may be refused.",
+                        None => "The forge has not computed whether this can be merged yet.",
+                    }
+                    .into();
+                    HS.with(|h| h.borrow_mut().pr_head_sha = p.head_sha.clone());
+                    hub.set_pr_branches(format!("{} into {}", p.head, p.base).into());
+                    hub.set_pr(row);
+                    hub.set_pr_body(md_model(&p.body));
+                    hub.set_pr_posts(posts(talk));
+                }
+                Err(e) => hub.set_error(err_text(&e)),
+            }
+        },
+    );
+}
+
+fn load_pr_tab(ctx: &Ctx, tab: &str) {
+    let Some(t) = target() else { return };
+    let (n, sha) = HS.with(|h| {
+        let h = h.borrow();
+        (h.pr, h.pr_head_sha.clone())
+    });
+    let tab = tab.to_string();
+    let epoch_id = current();
+    match tab.as_str() {
+        "files" => bg(
+            &ctx.weak,
+            epoch_id,
+            move |cfg| Ok(conn(cfg, &t.pid)?.client.pull_files(&t.owner, &t.name, n)?),
+            |ui, r| match r {
+                Ok(f) => ui.global::<Hub>().set_pr_files(files_model(&f)),
+                Err(e) => ui.global::<Hub>().set_error(err_text(&e)),
+            },
+        ),
+        "commits" => bg(
+            &ctx.weak,
+            epoch_id,
+            move |cfg| {
+                Ok(conn(cfg, &t.pid)?
+                    .client
+                    .pull_commits(&t.owner, &t.name, n)?)
+            },
+            |ui, r| match r {
+                Ok(v) => ui.global::<Hub>().set_pr_commits(commit_rows(v)),
+                Err(e) => ui.global::<Hub>().set_error(err_text(&e)),
+            },
+        ),
+        "checks" => bg(
+            &ctx.weak,
+            epoch_id,
+            move |cfg| Ok(conn(cfg, &t.pid)?.client.checks(&t.owner, &t.name, &sha)?),
+            |ui, r| match r {
+                Ok(v) => ui.global::<Hub>().set_pr_checks(model(
+                    v.into_iter()
+                        .map(|c| CheckRow {
+                            name: c.name.into(),
+                            state: c.state.into(),
+                        })
+                        .collect(),
+                )),
+                Err(e) => ui.global::<Hub>().set_error(err_text(&e)),
+            },
+        ),
+        _ => {}
+    }
+}
+
+fn load_issues(ctx: &Ctx) {
+    let (Some(ui), Some(t)) = (ctx.weak.upgrade(), target()) else {
+        return;
+    };
+    let state = ui.global::<Hub>().get_issue_state().to_string();
+    let epoch_id = bump();
+    bg(
+        &ctx.weak,
+        epoch_id,
+        move |cfg| {
+            Ok(conn(cfg, &t.pid)?
+                .client
+                .issues(&t.owner, &t.name, &state)?)
+        },
+        |ui, r| {
+            let hub = ui.global::<Hub>();
+            match r {
+                Ok(v) => {
+                    hub.set_error("".into());
+                    hub.set_issues(model(v.iter().map(issue_row).collect()));
+                }
+                Err(e) => hub.set_error(err_text(&e)),
+            }
+        },
+    );
+}
+
+fn open_issue(ctx: &Ctx, n: u64) {
+    let (Some(ui), Some(t)) = (ctx.weak.upgrade(), target()) else {
+        return;
+    };
+    let hub = ui.global::<Hub>();
+    hub.set_tab("issues".into());
+    hub.set_issue_open(true);
+    hub.set_new_issue_form(false);
+    hub.set_issue_posts(model(vec![]));
+    hub.set_issue_body(model(vec![]));
+    hub.set_action_out(Out {
+        text: "".into(),
+        ok: true,
+    });
+    HS.with(|h| h.borrow_mut().issue = n);
+    let epoch_id = bump();
+    bg(
+        &ctx.weak,
+        epoch_id,
+        move |cfg| {
+            let c = conn(cfg, &t.pid)?;
+            Ok((
+                c.client.issue_detail(&t.owner, &t.name, n)?,
+                c.client.comments(&t.owner, &t.name, n)?,
+            ))
+        },
+        |ui, r| {
+            let hub = ui.global::<Hub>();
+            match r {
+                Ok((i, talk)) => {
+                    hub.set_issue(issue_row(&i));
+                    hub.set_issue_body(md_model(&i.body));
+                    hub.set_issue_posts(posts(talk));
+                }
+                Err(e) => hub.set_error(err_text(&e)),
+            }
+        },
+    );
+}
+
+fn run_state(status: &str, conclusion: &str) -> String {
+    if status == "completed"
+        || (!conclusion.is_empty() && status != "in_progress" && status != "queued")
+    {
+        if conclusion.is_empty() {
+            status.to_string()
+        } else {
+            conclusion.to_string()
+        }
+    } else if status.is_empty() {
+        "pending".into()
+    } else {
+        status.to_string()
+    }
+}
+
+fn load_runs(ctx: &Ctx) {
+    let Some(t) = target() else { return };
+    let epoch_id = bump();
+    bg(
+        &ctx.weak,
+        epoch_id,
+        move |cfg| Ok(conn(cfg, &t.pid)?.client.runs(&t.owner, &t.name)?),
+        |ui, r| {
+            let hub = ui.global::<Hub>();
+            match r {
+                Ok(v) => {
+                    hub.set_error("".into());
+                    hub.set_runs(model(
+                        v.into_iter()
+                            .map(|r| RunRow {
+                                id: r.id.to_string().into(),
+                                state: run_state(&r.status, &r.conclusion).into(),
+                                name: r.name.into(),
+                                title: r.title.into(),
+                                branch: r.branch.into(),
+                                event: r.event.into(),
+                                created: ago(&r.created_at).into(),
+                                url: r.url.into(),
+                            })
+                            .collect(),
+                    ));
+                }
+                Err(e) => {
+                    hub.set_runs(model(vec![]));
+                    hub.set_error(err_text(&e));
+                }
+            }
+        },
+    );
+}
+
+fn open_run(ctx: &Ctx, id: &str) {
+    let (Some(ui), Some(t)) = (ctx.weak.upgrade(), target()) else {
+        return;
+    };
+    let hub = ui.global::<Hub>();
+    let Some(row) = hub.get_runs().iter().find(|r| r.id.as_str() == id) else {
+        return;
+    };
+    let Ok(n) = id.parse::<u64>() else { return };
+    hub.set_run(row);
+    hub.set_run_open(true);
+    hub.set_jobs(model(vec![]));
+    hub.set_job_name("".into());
+    hub.set_job_log(model(vec![]));
+    HS.with(|h| h.borrow_mut().run = n);
+    let epoch_id = bump();
+    bg(
+        &ctx.weak,
+        epoch_id,
+        move |cfg| Ok(conn(cfg, &t.pid)?.client.jobs(&t.owner, &t.name, n)?),
+        |ui, r| {
+            let hub = ui.global::<Hub>();
+            match r {
+                Ok(v) => hub.set_jobs(model(
+                    v.into_iter()
+                        .map(|j| JobRow {
+                            id: j.id.to_string().into(),
+                            state: run_state(&j.status, &j.conclusion).into(),
+                            name: j.name.into(),
+                        })
+                        .collect(),
+                )),
+                Err(e) => hub.set_error(err_text(&e)),
+            }
+        },
+    );
+}
+
+fn open_job(ctx: &Ctx, id: &str, name: &str) {
+    let (Some(ui), Some(t)) = (ctx.weak.upgrade(), target()) else {
+        return;
+    };
+    let Ok(n) = id.parse::<u64>() else { return };
+    let hub = ui.global::<Hub>();
+    hub.set_job_name(name.into());
+    hub.set_job_log(model(vec![DiffLine {
+        kind: "note".into(),
+        text: "Loading…".into(),
+    }]));
+    let epoch_id = current();
+    bg(
+        &ctx.weak,
+        epoch_id,
+        move |cfg| {
+            Ok(conn(cfg, &t.pid)?
+                .client
+                .job_log(&t.owner, &t.name, n, LOG_BYTES)?)
+        },
+        |ui, r| {
+            let hub = ui.global::<Hub>();
+            match r {
+                Ok(text) => hub.set_job_log(text_lines(&text, false)),
+                Err(e) => hub.set_job_log(model(vec![DiffLine {
+                    kind: "note".into(),
+                    text: format!("Cannot load the log: {e:#}").into(),
+                }])),
+            }
+        },
+    );
+}
+
+// ---------- writes (pull requests, issues) ----------
+
+/// Runs a forge write; on success shows `ok_msg` and runs `after` on the UI thread.
+fn write(
+    ctx: &Ctx,
+    ok_msg: &'static str,
+    work: impl FnOnce(&Config, &Target) -> anyhow::Result<()> + Send + 'static,
+    after: impl FnOnce(&Ctx) + Send + 'static,
+) {
+    let Some(t) = target() else { return };
+    let c2 = ctx.clone();
+    bg(
+        &ctx.weak,
+        current(),
+        move |cfg| work(cfg, &t),
+        move |ui, r| {
+            let hub = ui.global::<Hub>();
+            match r {
+                Ok(()) => {
+                    hub.set_action_out(Out {
+                        text: ok_msg.into(),
+                        ok: true,
+                    });
+                    toast(ui, ok_msg, false);
+                    after(&c2);
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    hub.set_action_out(Out {
+                        text: msg.clone().into(),
+                        ok: false,
+                    });
+                    toast(ui, msg.lines().next().unwrap_or("failed"), true);
+                }
+            }
+        },
+    );
+}
+
+/// The pull request or issue on screen: (number, is a pull request).
+fn current_item(ui: &MainWindow) -> Option<(u64, bool)> {
+    let hub = ui.global::<Hub>();
+    HS.with(|h| {
+        let h = h.borrow();
+        if hub.get_tab() == "pulls" && hub.get_pr_open() {
+            Some((h.pr, true))
+        } else if hub.get_tab() == "issues" && hub.get_issue_open() {
+            Some((h.issue, false))
+        } else {
+            None
+        }
+    })
+}
+
+fn reopen_item(ctx: &Ctx, n: u64, pull: bool) {
+    if pull {
+        open_pr(ctx, n);
+    } else {
+        open_issue(ctx, n);
+    }
+}
+
+// ---------- local changes ----------
+
+fn load_local(ctx: &Ctx) {
+    let (Some(ui), Some(t)) = (ctx.weak.upgrade(), target()) else {
+        return;
+    };
+    let Some(path) = t.path.clone() else {
+        return;
+    };
+    let _ = &ui;
+    let wanted = CURRENT_WT.with(|c| c.borrow().clone());
+    let epoch_id = current();
+    bg(
+        &ctx.weak,
+        epoch_id,
+        move |_| {
+            let wts = grove_core::inspect::worktrees(&path.join(".bare"))?;
+            let list: Vec<(String, PathBuf)> = wts
+                .into_iter()
+                .map(|w| {
+                    let b = w.branch.clone().unwrap_or_else(|| "(detached)".into());
+                    (b, w.path)
+                })
+                .collect();
+            let pick = list
+                .iter()
+                .find(|(b, _)| *b == wanted)
+                .or_else(|| list.iter().find(|(b, _)| *b == t.default_branch))
+                .or(list.first())
+                .cloned();
+            let changes = match &pick {
+                Some((_, p)) => status(p)?,
+                None => Vec::new(),
+            };
+            Ok((list, pick, changes))
+        },
+        |ui, r| {
+            let hub = ui.global::<Hub>();
+            match r {
+                Ok((list, pick, changes)) => {
+                    hub.set_local_wts(model(
+                        list.iter()
+                            .map(|(b, _)| SharedString::from(b.as_str()))
+                            .collect(),
+                    ));
+                    if let Some((b, p)) = &pick {
+                        CURRENT_WT.with(|c| *c.borrow_mut() = b.clone());
+                        hub.set_local_wt(b.clone().into());
+                        hub.set_local_note(format!("{}", p.display()).into());
+                    }
+                    set_changes(ui, changes.into_iter().map(|(s, p)| (s, p, true)).collect());
+                    HS.with(|h| h.borrow_mut().wts = list);
+                }
+                Err(e) => hub.set_local_out(Out {
+                    text: format!("{e:#}").into(),
+                    ok: false,
+                }),
+            }
+        },
+    );
+}
+
+fn set_changes(ui: &MainWindow, v: Vec<(String, String, bool)>) {
+    ui.global::<Hub>().set_changes(model(
+        v.iter()
+            .map(|(s, p, c)| ChangeRow {
+                status: s.clone().into(),
+                path: p.clone().into(),
+                checked: *c,
+            })
+            .collect(),
+    ));
+    HS.with(|h| h.borrow_mut().changes = v);
+}
+
+/// `git status` of a worktree: (status code, path), untracked files included.
+fn status(wt: &Path) -> anyhow::Result<Vec<(String, String)>> {
+    let out = Git::new(wt).run(&["status", "--porcelain=v2", "--untracked-files=all"])?;
+    let mut v = Vec::new();
+    for l in out.lines() {
+        if let Some(p) = l.strip_prefix("? ") {
+            v.push(("??".to_string(), p.to_string()));
+            continue;
+        }
+        let f: Vec<&str> = l.splitn(9, ' ').collect();
+        match f.first() {
+            Some(&"1") if f.len() == 9 => v.push((
+                f[1].replace('.', "").chars().take(1).collect(),
+                f[8].to_string(),
+            )),
+            Some(&"2") => {
+                // `2 XY sub mH mI mW hH hI Xscore path\torig`
+                let rest: Vec<&str> = l.splitn(10, ' ').collect();
+                let path = rest.get(9).and_then(|x| x.split('\t').next()).unwrap_or("");
+                v.push(("R".to_string(), path.to_string()));
+            }
+            Some(&"u") => {
+                let rest: Vec<&str> = l.splitn(11, ' ').collect();
+                v.push(("U".to_string(), rest.get(10).unwrap_or(&"").to_string()));
+            }
+            _ => {}
+        }
+    }
+    Ok(v)
+}
+
+thread_local! {
+    /// The worktree (branch) picked in the Local changes tab.
+    static CURRENT_WT: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// The worktree the Local changes tab works on.
+fn selected_wt() -> Option<(String, PathBuf)> {
+    let want = CURRENT_WT.with(|c| c.borrow().clone());
+    HS.with(|h| {
+        let h = h.borrow();
+        h.wts
+            .iter()
+            .find(|(b, _)| *b == want)
+            .or(h.wts.first())
+            .cloned()
+    })
+}
+
+/// Git environment with the provider's credentials for pushes.
+fn push_env(cfg: &Config, pid: &str) -> Vec<(String, String)> {
+    workflow::connect(cfg, pid)
+        .map(|f| f.git_env)
+        .unwrap_or_else(|_| grove_core::git::noninteractive_env())
+}
+
+fn with_env(g: Git, env: &[(String, String)]) -> Git {
+    env.iter().fold(g, |g, (k, v)| g.with_env(k, v))
+}
+
+fn local_job(
+    ctx: &Ctx,
+    work: impl FnOnce(&Config, &Target, &Path) -> anyhow::Result<String> + Send + 'static,
+) {
+    let (Some(t), Some((_, wt))) = (target(), selected_wt()) else {
+        return;
+    };
+    let c2 = ctx.clone();
+    bg(
+        &ctx.weak,
+        current(),
+        move |cfg| work(cfg, &t, &wt),
+        move |ui, r| {
+            let hub = ui.global::<Hub>();
+            match r {
+                Ok(msg) => {
+                    toast(ui, msg.lines().next().unwrap_or("done"), false);
+                    hub.set_local_out(Out {
+                        text: msg.into(),
+                        ok: true,
+                    });
+                }
+                Err(e) => hub.set_local_out(Out {
+                    text: format!("{e:#}").into(),
+                    ok: false,
+                }),
+            }
+            load_local(&c2);
+        },
+    );
+}
+
+fn commit_changes(ctx: &Ctx, message: &str, push: bool) {
+    let picked: Vec<(String, String)> = HS.with(|h| {
+        h.borrow()
+            .changes
+            .iter()
+            .filter(|(_, _, c)| *c)
+            .map(|(s, p, _)| (s.clone(), p.clone()))
+            .collect()
+    });
+    if picked.is_empty() {
+        if let Some(ui) = ctx.weak.upgrade() {
+            toast(&ui, "Select at least one file", true);
+        }
+        return;
+    }
+    let message = message.trim().to_string();
+    local_job(ctx, move |cfg, t, wt| {
+        let g = Git::new(wt);
+        let untracked: Vec<&str> = picked
+            .iter()
+            .filter(|(s, _)| s == "??")
+            .map(|(_, p)| p.as_str())
+            .collect();
+        if !untracked.is_empty() {
+            let mut args = vec!["add", "--"];
+            args.extend(untracked);
+            g.run(&args)?;
+        }
+        // `commit -- paths` commits exactly these paths as they are in the worktree and leaves
+        // whatever else is staged alone.
+        let mut args = vec!["commit", "-q", "-m", message.as_str(), "--"];
+        args.extend(picked.iter().map(|(_, p)| p.as_str()));
+        g.run(&args)?;
+        let head = g.run(&["log", "-1", "--format=%h %s"])?;
+        let mut msg = format!("committed {head}");
+        if push {
+            let env = push_env(cfg, &t.pid);
+            with_env(Git::new(wt), &env).run(&["push", "-q", "-u", "origin", "HEAD"])?;
+            msg.push_str(" and pushed");
+        }
+        Ok(msg)
+    });
+}
+
+fn push_local(ctx: &Ctx) {
+    local_job(ctx, |cfg, t, wt| {
+        let env = push_env(cfg, &t.pid);
+        with_env(Git::new(wt), &env).run(&["push", "-q", "-u", "origin", "HEAD"])?;
+        Ok("pushed".into())
+    });
+}
+
+fn new_branch(ctx: &Ctx, name: &str) {
+    let name = name.trim().to_string();
+    local_job(ctx, move |cfg, t, wt| {
+        let repo = t
+            .path
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("not on this machine"))?;
+        let bare = repo.join(".bare");
+        Git::new(&bare)
+            .run(&["check-ref-format", "--branch", &name])
+            .map_err(|_| anyhow::anyhow!("{name:?} is not a valid branch name"))?;
+        let taken: Vec<String> = std::fs::read_dir(&repo)?
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        let taken_ref: Vec<&str> = taken.iter().map(String::as_str).collect();
+        let dir = repo.join(grove_core::layout::dir_name(&name, &taken_ref));
+        let base = Git::new(wt).run(&["rev-parse", "HEAD"])?;
+        Git::new(&bare).run(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            &name,
+            &dir.to_string_lossy(),
+            &base,
+        ])?;
+        let env = push_env(cfg, &t.pid);
+        let pushed = with_env(Git::new(&dir), &env)
+            .run(&["push", "-q", "-u", "origin", &name])
+            .map(|_| " and pushed it")
+            .unwrap_or(" (push it later: it is not on the forge yet)");
+        CURRENT_WT.with(|c| *c.borrow_mut() = name.clone());
+        Ok(format!(
+            "created branch {name} in {}{pushed}",
+            dir.display()
+        ))
+    });
+}
+
+// ---------- accounts ----------
+
+fn refresh_accounts(ctx: &Ctx) {
+    let epoch_id = current();
+    conns().lock().unwrap().clear();
+    bg(
+        &ctx.weak,
+        epoch_id,
+        |cfg| {
+            let mut rows = Vec::new();
+            for (id, pc) in &cfg.providers {
+                let kind = format!("{:?}", pc.kind).to_lowercase();
+                let url = pc
+                    .url
+                    .clone()
+                    .unwrap_or_else(|| "https://github.com".into());
+                let r = (|| -> anyhow::Result<(forge::Account, String)> {
+                    let c = conn(cfg, id)?;
+                    Ok((c.client.account()?, c.source.clone()))
+                })();
+                rows.push(match r {
+                    Ok((a, source)) => (
+                        id.clone(),
+                        kind,
+                        url,
+                        a.login,
+                        a.name,
+                        source,
+                        a.orgs.join(", "),
+                        String::new(),
+                    ),
+                    Err(e) => (
+                        id.clone(),
+                        kind,
+                        url,
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        format!("{e:#}"),
+                    ),
+                });
+            }
+            Ok(rows)
+        },
+        |ui, r| {
+            let hub = ui.global::<Hub>();
+            match r {
+                Ok(rows) => hub.set_accounts(model(
+                    rows.into_iter()
+                        .map(
+                            |(id, kind, url, login, name, source, orgs, error)| AccountRow {
+                                id: id.into(),
+                                kind: kind.into(),
+                                url: url.into(),
+                                login: login.into(),
+                                name: name.into(),
+                                source: source.into(),
+                                orgs: if orgs.is_empty() {
+                                    "–".into()
+                                } else {
+                                    orgs.into()
+                                },
+                                error: error.lines().next().unwrap_or("").to_string().into(),
+                            },
+                        )
+                        .collect(),
+                )),
+                Err(e) => hub.set_error(err_text(&e)),
+            }
+        },
+    );
+}
+
+// ---------- wiring ----------
+
+/// Opens a URL in the desktop's browser (`xdg-open`, detached).
+fn open_url(u: &str) {
+    if !(u.starts_with("https://") || u.starts_with("http://")) {
+        return;
+    }
+    let _ = std::process::Command::new("xdg-open")
+        .arg(u)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// Called when the main window switches views.
+pub fn on_view(ctx: &Ctx, view: &str) {
+    match view {
+        "home" => refresh(ctx, false, true),
+        "projects" => refresh(ctx, false, false),
+        "accounts" => {}
+        _ => {}
+    }
+}
+
+/// Namespaces for the combo box (with "All namespaces" first) and the sidebar.
+pub fn set_namespaces(ui: &MainWindow, names: &[String]) {
+    let mut v = vec![SharedString::from(ALL)];
+    v.extend(names.iter().map(|n| SharedString::from(n.as_str())));
+    ui.global::<Hub>().set_namespaces(model(v));
+    ui.set_ns_names(model(
+        names
+            .iter()
+            .map(|n| SharedString::from(n.as_str()))
+            .collect(),
+    ));
+}
+
+/// Drops cached connections and lists (after a config change or a login).
+pub fn invalidate() {
+    conns().lock().unwrap().clear();
+    HS.with(|h| h.borrow_mut().projects_at = None);
+}
+
+pub fn wire(ui: &MainWindow, ctx: &Ctx, config_path: Option<PathBuf>) {
+    HS.with(|h| h.borrow_mut().config_path = config_path);
+    let hub = ui.global::<Hub>();
+    hub.set_projects_ns(ALL.into());
+
+    let c = ctx.clone();
+    hub.on_navigate(move |v| {
+        if let Some(ui) = c.weak.upgrade() {
+            ui.set_view(v.clone());
+            on_view(&c, &v);
+        }
+    });
+    let c = ctx.clone();
+    hub.on_refresh_home(move || refresh(&c, true, true));
+    let c = ctx.clone();
+    hub.on_refresh_projects(move |force| refresh(&c, force, false));
+    let c = ctx.clone();
+    hub.on_open_ns(move |n| open_ns(&c, &n));
+    let c = ctx.clone();
+    hub.on_open_repo(move |k| open_repo(&c, &k, "code"));
+    let c = ctx.clone();
+    hub.on_open_inbox(move |k, n, pull| {
+        open_repo(&c, &k, if pull { "pulls" } else { "issues" });
+        if pull {
+            open_pr(&c, n as u64);
+        } else {
+            open_issue(&c, n as u64);
+        }
+    });
+    let c = ctx.clone();
+    hub.on_clone_repo(move |k| {
+        let Some(ui) = c.weak.upgrade() else { return };
+        let Some((_, _, name, group)) = parse_key(&k) else {
+            return;
+        };
+        if group.is_empty() {
+            toast(&ui, "This repository belongs to no namespace", true);
+            return;
+        }
+        let c2 = c.clone();
+        crate::run_cli(
+            &c,
+            &ui,
+            None,
+            vec!["import".into(), group, name],
+            String::new(),
+            move |ui, ok, text| {
+                let last = text.lines().last().unwrap_or("").to_string();
+                toast(ui, if ok { "Cloned" } else { &last }, !ok);
+                if ok {
+                    invalidate();
+                    refresh(&c2, true, false);
+                    if ui.get_view() == "frepo" {
+                        let key = ui.global::<Hub>().get_repo().key.to_string();
+                        let tab = ui.global::<Hub>().get_tab().to_string();
+                        let c3 = c2.clone();
+                        // Re-open once the list knows the local path.
+                        slint::Timer::single_shot(Duration::from_secs(3), move || {
+                            open_repo(&c3, &key, &tab)
+                        });
+                    }
+                }
+            },
+        );
+    });
+    hub.on_open_url(|u| open_url(&u));
+    let c = ctx.clone();
+    hub.on_open_local(move |p| {
+        let Some(ui) = c.weak.upgrade() else { return };
+        let launcher = ui.get_launchers().iter().next().map(|l| l.name.to_string());
+        let mut args = vec!["open".to_string(), p.to_string()];
+        if let Some(l) = launcher {
+            args.extend(["--with".into(), l]);
+        }
+        crate::run_cli(&c, &ui, None, args, String::new(), |ui, ok, text| {
+            toast(ui, text.lines().last().unwrap_or(""), !ok);
+        });
+    });
+    let c = ctx.clone();
+    hub.on_forget_repo(move |k| {
+        let Some(ui) = c.weak.upgrade() else { return };
+        let Some((_, _, name, group)) = parse_key(&k) else {
+            return;
+        };
+        crate::run_cli(
+            &c,
+            &ui,
+            None,
+            vec!["forget".into(), format!("{group}/{name}")],
+            String::new(),
+            |ui, ok, text| {
+                toast(ui, text.lines().last().unwrap_or(""), !ok);
+            },
+        );
+    });
+    let c = ctx.clone();
+    hub.on_scan_remote(move || {
+        let w = c.weak.clone();
+        c.core.ipc_bg(serde_json::json!({"v": 1, "cmd": "scan"}), move |r| {
+            if let Some(ui) = w.upgrade() {
+                let ok = r["ok"] == true;
+                toast(
+                    &ui,
+                    if ok {
+                        "Looking for new repositories; new ones appear in Activity as they are cloned"
+                    } else {
+                        r["error"].as_str().unwrap_or("daemon not reachable")
+                    },
+                    !ok,
+                );
+            }
+        });
+    });
+    let c = ctx.clone();
+    hub.on_tab_changed(move |t| {
+        bump();
+        if let Some(ui) = c.weak.upgrade() {
+            let hub = ui.global::<Hub>();
+            hub.set_error("".into());
+            hub.set_pr_open(false);
+            hub.set_issue_open(false);
+            hub.set_run_open(false);
+            hub.set_commit_open(false);
+        }
+        load_tab(&c, &t);
+    });
+    let c = ctx.clone();
+    hub.on_branch_changed(move |_| {
+        if let Some(ui) = c.weak.upgrade() {
+            let tab = ui.global::<Hub>().get_tab().to_string();
+            load_tab(&c, &tab);
+        }
+    });
+    let c = ctx.clone();
+    hub.on_open_entry(move |p, kind| {
+        if kind == "dir" {
+            load_tree(&c, &p);
+        } else {
+            open_file(&c, &p);
+        }
+    });
+    let c = ctx.clone();
+    hub.on_code_up(move || {
+        let Some(ui) = c.weak.upgrade() else { return };
+        let hub = ui.global::<Hub>();
+        if !hub.get_file_name().is_empty() {
+            hub.set_file_name("".into());
+            return;
+        }
+        let p = hub.get_code_path().to_string();
+        let up = p
+            .rsplit_once('/')
+            .map(|(a, _)| a.to_string())
+            .unwrap_or_default();
+        load_tree(&c, &up);
+    });
+    let c = ctx.clone();
+    hub.on_open_commit(move |s| open_commit(&c, &s));
+    let c = ctx.clone();
+    hub.on_close_commit(move || {
+        if let Some(ui) = c.weak.upgrade() {
+            ui.global::<Hub>().set_commit_open(false);
+        }
+    });
+    let c = ctx.clone();
+    hub.on_pr_filter(move |_| load_pulls(&c));
+    let c = ctx.clone();
+    hub.on_open_pr(move |n| open_pr(&c, n as u64));
+    let c = ctx.clone();
+    hub.on_close_pr(move || {
+        if let Some(ui) = c.weak.upgrade() {
+            ui.global::<Hub>().set_pr_open(false);
+        }
+        load_pulls(&c);
+    });
+    let c = ctx.clone();
+    hub.on_pr_tab_changed(move |t| load_pr_tab(&c, &t));
+    let c = ctx.clone();
+    hub.on_issue_filter(move |_| load_issues(&c));
+    let c = ctx.clone();
+    hub.on_open_issue(move |n| open_issue(&c, n as u64));
+    let c = ctx.clone();
+    hub.on_close_issue(move || {
+        if let Some(ui) = c.weak.upgrade() {
+            ui.global::<Hub>().set_issue_open(false);
+        }
+        load_issues(&c);
+    });
+    let c = ctx.clone();
+    hub.on_open_run(move |id| open_run(&c, &id));
+    let c = ctx.clone();
+    hub.on_close_run(move || {
+        if let Some(ui) = c.weak.upgrade() {
+            ui.global::<Hub>().set_run_open(false);
+        }
+    });
+    let c = ctx.clone();
+    hub.on_open_job(move |id, name| open_job(&c, &id, &name));
+
+    // writes
+    let c = ctx.clone();
+    hub.on_post_comment(move |body| {
+        let Some(ui) = c.weak.upgrade() else { return };
+        let Some((n, pull)) = current_item(&ui) else {
+            return;
+        };
+        let body = body.to_string();
+        write(
+            &c,
+            "Comment posted",
+            move |cfg, t| {
+                Ok(conn(cfg, &t.pid)?
+                    .client
+                    .comment(&t.owner, &t.name, n, &body)?)
+            },
+            move |c| reopen_item(c, n, pull),
+        );
+    });
+    let c = ctx.clone();
+    hub.on_review(move |event, body| {
+        let Some(ui) = c.weak.upgrade() else { return };
+        let Some((n, true)) = current_item(&ui) else {
+            return;
+        };
+        let ev = match event.as_str() {
+            "approve" => ReviewEvent::Approve,
+            "request-changes" => ReviewEvent::RequestChanges,
+            _ => ReviewEvent::Comment,
+        };
+        let body = body.to_string();
+        write(
+            &c,
+            "Review submitted",
+            move |cfg, t| {
+                Ok(conn(cfg, &t.pid)?
+                    .client
+                    .review(&t.owner, &t.name, n, ev, &body)?)
+            },
+            move |c| open_pr(c, n),
+        );
+    });
+    let c = ctx.clone();
+    hub.on_merge(move |how| {
+        let Some(ui) = c.weak.upgrade() else { return };
+        let Some((n, true)) = current_item(&ui) else {
+            return;
+        };
+        let m = match how.as_str() {
+            "squash" => forge::MergeMethod::Squash,
+            "rebase" => forge::MergeMethod::Rebase,
+            _ => forge::MergeMethod::Merge,
+        };
+        ui.set_confirm_text(
+            format!("Merge pull request #{n} ({how})? This changes the base branch on the forge.")
+                .into(),
+        );
+        let c2 = c.clone();
+        crate::ask_confirm(Box::new(move || {
+            write(
+                &c2,
+                "Pull request merged",
+                move |cfg, t| Ok(conn(cfg, &t.pid)?.client.merge(&t.owner, &t.name, n, m)?),
+                move |c| open_pr(c, n),
+            );
+        }));
+    });
+    let c = ctx.clone();
+    hub.on_set_state(move |open| {
+        let Some(ui) = c.weak.upgrade() else { return };
+        let Some((n, pull)) = current_item(&ui) else {
+            return;
+        };
+        write(
+            &c,
+            if open { "Reopened" } else { "Closed" },
+            move |cfg, t| {
+                Ok(conn(cfg, &t.pid)?
+                    .client
+                    .set_state(&t.owner, &t.name, n, open, pull)?)
+            },
+            move |c| reopen_item(c, n, pull),
+        );
+    });
+    let c = ctx.clone();
+    hub.on_create_pr(move |head, base, title, body| {
+        let (head, base, title, body) = (
+            head.to_string(),
+            base.to_string(),
+            title.to_string(),
+            body.to_string(),
+        );
+        let created: Arc<Mutex<u64>> = Arc::default();
+        let c_out = created.clone();
+        write(
+            &c,
+            "Pull request created",
+            move |cfg, t| {
+                let p = conn(cfg, &t.pid)?
+                    .client
+                    .create_pull(&t.owner, &t.name, &head, &base, &title, &body)?;
+                *c_out.lock().unwrap() = p.number;
+                Ok(())
+            },
+            move |c| {
+                let n = *created.lock().unwrap();
+                if let Some(ui) = c.weak.upgrade() {
+                    ui.global::<Hub>().set_new_pr_form(false);
+                }
+                open_pr(c, n);
+            },
+        );
+    });
+    let c = ctx.clone();
+    hub.on_create_issue(move |title, body| {
+        let (title, body) = (title.to_string(), body.to_string());
+        let created: Arc<Mutex<u64>> = Arc::default();
+        let c_out = created.clone();
+        write(
+            &c,
+            "Issue created",
+            move |cfg, t| {
+                let i = conn(cfg, &t.pid)?
+                    .client
+                    .create_issue(&t.owner, &t.name, &title, &body)?;
+                *c_out.lock().unwrap() = i.number;
+                Ok(())
+            },
+            move |c| {
+                let n = *created.lock().unwrap();
+                if let Some(ui) = c.weak.upgrade() {
+                    ui.global::<Hub>().set_new_issue_form(false);
+                }
+                open_issue(c, n);
+            },
+        );
+    });
+
+    // local changes
+    let c = ctx.clone();
+    hub.on_local_wt_changed(move |w| {
+        CURRENT_WT.with(|x| *x.borrow_mut() = w.to_string());
+        load_local(&c);
+    });
+    let w = ui.as_weak();
+    hub.on_toggle_change(move |i, on| {
+        HS.with(|h| {
+            if let Some(x) = h.borrow_mut().changes.get_mut(i as usize) {
+                x.2 = on;
+            }
+        });
+        let _ = &w;
+    });
+    let c = ctx.clone();
+    hub.on_commit_changes(move |m, push| commit_changes(&c, &m, push));
+    let c = ctx.clone();
+    hub.on_push_local(move || push_local(&c));
+    let c = ctx.clone();
+    hub.on_new_branch(move |n| new_branch(&c, &n));
+    let c = ctx.clone();
+    hub.on_refresh_local(move || load_local(&c));
+    let c = ctx.clone();
+    hub.on_pr_from_local(move || {
+        let Some(ui) = c.weak.upgrade() else { return };
+        let b = CURRENT_WT.with(|x| x.borrow().clone());
+        let b = if b.is_empty() {
+            ui.global::<Hub>().get_local_wt().to_string()
+        } else {
+            b
+        };
+        let hub = ui.global::<Hub>();
+        hub.set_tab("pulls".into());
+        hub.set_pr_open(false);
+        hub.set_new_pr_head(b.into());
+        hub.set_new_pr_form(true);
+        hub.set_action_out(Out {
+            text: "".into(),
+            ok: true,
+        });
+        load_branches(&c);
+    });
+
+    let c = ctx.clone();
+    hub.on_refresh_accounts(move || refresh_accounts(&c));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc3339_parses_utc_and_offsets() {
+        assert_eq!(epoch("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(epoch("2000-03-01T00:00:00Z"), Some(951_868_800));
+        assert_eq!(epoch("2000-03-01T01:00:00+01:00"), Some(951_868_800));
+        assert_eq!(epoch("2000-02-29T23:00:00.123-01:00"), Some(951_868_800));
+        assert_eq!(epoch("nonsense"), None);
+    }
+
+    #[test]
+    fn rfc3339_round_trips() {
+        for t in [0, 951_868_800, 1_796_000_000] {
+            assert_eq!(epoch(&rfc3339(t)), Some(t));
+        }
+    }
+
+    #[test]
+    fn porcelain_v2_status_is_parsed() {
+        let tmp = crate::test_tmp::TempDir::new("grove-hub-status");
+        let d = tmp.path();
+        let g = Git::new(d);
+        g.run(&["init", "-q"]).unwrap();
+        std::fs::write(d.join("a.txt"), "a").unwrap();
+        g.run(&["add", "a.txt"]).unwrap();
+        g.run(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            "x",
+        ])
+        .unwrap();
+        std::fs::write(d.join("a.txt"), "b").unwrap();
+        std::fs::write(d.join("new file.txt"), "n").unwrap();
+        let s = status(d).unwrap();
+        assert!(s.contains(&("M".to_string(), "a.txt".to_string())), "{s:?}");
+        assert!(
+            s.contains(&("??".to_string(), "new file.txt".to_string())),
+            "{s:?}"
+        );
+    }
+}
