@@ -965,6 +965,7 @@ export component RepoView inherits VerticalLayout {
 
             Button {
                 text: "Up";
+                width: 70px;
                 enabled: Hub.code-path != "" || Hub.file-name != "";
                 clicked => {
                     Hub.code-up();
@@ -972,10 +973,11 @@ export component RepoView inherits VerticalLayout {
             }
 
             Text {
-                text: "/" + Hub.code-path;
+                text: "/" + (Hub.file-name != "" ? Hub.file-name : Hub.code-path);
                 vertical-alignment: center;
                 font-family: "monospace";
                 overflow: elide;
+                horizontal-stretch: 1;
             }
         }
 

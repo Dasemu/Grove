@@ -131,7 +131,7 @@ export component MainWindow inherits Window {
     callback open-in(string, string);
     callback add-provider(string, string, string, string, bool);
     callback remove-provider(string);
-    callback add-group(string, string, string, string, string, string, bool);
+    callback add-group(string, string, string, string, string, string, bool, string, string, string, string);
     callback remove-group(string);
     callback scan-import(string, bool);
     callback import-selected(string);
@@ -239,7 +239,6 @@ export component MainWindow inherits Window {
                     active: root.view == "accounts";
                     clicked => {
                         root.go("accounts");
-                        Hub.refresh-accounts();
                     }
                 }
 
@@ -1191,6 +1190,54 @@ export component MainWindow inherits Window {
 
                             HorizontalLayout {
                                 spacing: 8px;
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    horizontal-stretch: 2;
+                                    Muted {
+                                        text: "Template (git URL, empty: none or the global one)";
+                                    }
+
+                                    grp-template := LineEdit {
+                                        placeholder-text: "https://forge/owner/template.git";
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    Muted {
+                                        text: "Default branch";
+                                    }
+
+                                    grp-branch := LineEdit {
+                                        placeholder-text: "main";
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    Muted {
+                                        text: "Extra branches";
+                                    }
+
+                                    grp-branches := LineEdit {
+                                        placeholder-text: "development";
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    Muted {
+                                        text: "Auto-clone";
+                                    }
+
+                                    grp-auto := ComboBox {
+                                        model: ["default", "on", "off"];
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
                                 alignment: start;
                                 grp-replace := CheckBox {
                                     text: "Replace an existing namespace with this name";
@@ -1201,13 +1248,13 @@ export component MainWindow inherits Window {
                                     primary: true;
                                     enabled: !root.busy && grp-name.text != "";
                                     clicked => {
-                                        root.add-group(grp-name.text, grp-primary.current-value, grp-mirror.current-index > 0 ? grp-mirror.current-value : "", grp-owner.text, grp-mirror.current-index > 0 ? grp-mowner.text : "", grp-snap.current-value, grp-replace.checked);
+                                        root.add-group(grp-name.text, grp-primary.current-value, grp-mirror.current-index > 0 ? grp-mirror.current-value : "", grp-owner.text, grp-mirror.current-index > 0 ? grp-mowner.text : "", grp-snap.current-value, grp-replace.checked, grp-template.text, grp-branch.text, grp-branches.text, grp-auto.current-value);
                                     }
                                 }
                             }
 
                             Muted {
-                                text: "Public repos can take a different route (`grove group add --public-primary`); that is CLI only. The daemon picks up changes after `systemctl --user restart groved`.";
+                                text: "Public repos can take a different route (`grove group add --public-primary`); that is CLI only. With replace, empty template and branch fields keep the current values. The daemon reloads the configuration by itself.";
                                 font-size: 11px;
                             }
                         }

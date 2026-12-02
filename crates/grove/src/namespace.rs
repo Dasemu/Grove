@@ -218,6 +218,21 @@ pub fn describe_groups(cfg: &Config) -> Vec<String> {
                 };
                 s.push_str(&format!("  snapshots: {name}"));
             }
+            if let Some(a) = g.auto_clone {
+                s.push_str(&format!("  auto-clone: {}", if a { "on" } else { "off" }));
+            }
+            if !g.auto_clone_exclude.is_empty() {
+                s.push_str(&format!("  exclude: {}", g.auto_clone_exclude.join(",")));
+            }
+            if let Some(t) = &g.template {
+                s.push_str(&format!("  template: {t}"));
+            }
+            if let Some(b) = &g.default_branch {
+                s.push_str(&format!("  default branch: {b}"));
+            }
+            if !g.branches.is_empty() {
+                s.push_str(&format!("  branches: {}", g.branches.join(",")));
+            }
             s
         })
         .collect()

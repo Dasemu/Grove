@@ -1111,7 +1111,17 @@ fn wire(ui: &MainWindow, ctx: &Ctx) {
     });
     ui.on_add_group({
         let c = ctx.clone();
-        move |name, primary, mirror, owner, mirror_owner, snapshots, replace| {
+        move |name,
+              primary,
+              mirror,
+              owner,
+              mirror_owner,
+              snapshots,
+              replace,
+              template,
+              default_branch,
+              branches,
+              auto_clone| {
             let Some(ui) = c.weak.upgrade() else { return };
             let primary = first_or(primary.as_str(), &ui.get_providers());
             let args = model::group_add_args(&model::GroupForm {
@@ -1122,6 +1132,10 @@ fn wire(ui: &MainWindow, ctx: &Ctx) {
                 mirror_owner: mirror_owner.to_string(),
                 snapshots: snapshots.to_string(),
                 replace,
+                template: template.to_string(),
+                default_branch: default_branch.to_string(),
+                branches: branches.to_string(),
+                auto_clone: auto_clone.to_string(),
             });
             run_settings_cli(&c, &ui, args, "Namespace saved");
         }
@@ -1530,7 +1544,21 @@ fn run() -> Result<()> {
         }
     }
     // The first view's forge data (the home inbox by default) loads in the background.
-    hub::on_view(&ctx, &ui.get_view());
+    // `--view ns:<name>` and `--view frepo:<provider|owner|repo|group>[#tab]` open those screens.
+    match arg("--view").as_deref().and_then(|v| v.split_once(':')) {
+        Some(("ns", n)) => hub::open_ns(&ctx, n),
+        Some(("frepo", k)) => {
+            let (k, tab) = k.split_once('#').unwrap_or((k, "code"));
+            match tab.split_once('/') {
+                Some((t, n)) => {
+                    hub::open_repo(&ctx, k, t);
+                    hub::open_item(&ctx, t, n.parse().unwrap_or(0));
+                }
+                None => hub::open_repo(&ctx, k, tab),
+            }
+        }
+        _ => hub::on_view(&ctx, &ui.get_view()),
+    }
 
     // Tray actions arrive on the tray's thread.
     let on_action: Arc<dyn Fn(Action) + Send + Sync> = {

@@ -911,6 +911,16 @@ impl Client {
 
     // ---------- writes ----------
 
+    /// Makes `branch` the repo's default branch.
+    pub fn set_default_branch(&self, owner: &str, repo: &str, branch: &str) -> Result<()> {
+        self.http.ok(
+            "PATCH",
+            &Self::rp(owner, repo),
+            Some(&json!({ "default_branch": branch })),
+        )?;
+        Ok(())
+    }
+
     pub fn comment(&self, owner: &str, repo: &str, n: u64, body: &str) -> Result<()> {
         self.http.ok(
             "POST",

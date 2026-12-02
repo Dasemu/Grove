@@ -112,6 +112,12 @@ enum Cmd {
         name: String,
         #[arg(long)]
         public: bool,
+        /// Start from this template (git URL) instead of the namespace's
+        #[arg(long, value_name = "URL", conflicts_with = "no_template")]
+        template: Option<String>,
+        /// Start with an empty commit even if the namespace has a template
+        #[arg(long)]
+        no_template: bool,
         /// Open the new worktree afterwards (with LAUNCHER, or the default one)
         #[arg(long, value_name = "LAUNCHER", num_args = 0..=1, default_missing_value = "")]
         open: Option<String>,
@@ -174,6 +180,8 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+// Parsed once per run: the size of the `add` variant does not matter.
+#[allow(clippy::large_enum_variant)]
 enum GroupCmd {
     /// List the namespaces
     List,
@@ -820,10 +828,17 @@ fn main() -> Result<()> {
             group,
             name,
             public,
+            template,
+            no_template,
             open,
         } => {
             let cfg = load_config(&cli.config)?;
-            let wt = workflow::new_repo(&cfg, group, name, !public)?;
+            let choice = match (template, no_template) {
+                (Some(u), _) => workflow::TemplateChoice::Url(u.clone()),
+                (None, true) => workflow::TemplateChoice::None,
+                (None, false) => workflow::TemplateChoice::Configured,
+            };
+            let wt = workflow::new_repo_with(&cfg, group, name, !public, &choice)?;
             println!("ready: {}", wt.display());
             if let Some(with) = open {
                 let with = (!with.is_empty()).then_some(with.as_str());

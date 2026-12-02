@@ -7,7 +7,9 @@ use grove_core::config::{
     Config, Group, Layout, Machine, Protocol, Provider as ProviderCfg, ProviderKind, Root,
 };
 use grove_core::git::Git;
-use grove_core::registry::{Entry, Registry, clone_bare_layout, init_bare_layout, push_initial};
+use grove_core::registry::{
+    Entry, Initial, Registry, clone_bare_layout, init_bare_layout_with, push_branches,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -212,44 +214,229 @@ pub fn login(cfg: &Config, id: &str, tok: &str) -> Result<String> {
 
 /// Creates the remote repo, the local bare layout, the mirrors and the registry entry.
 pub fn new_repo(cfg: &Config, group_name: &str, name: &str, private: bool) -> Result<PathBuf> {
+    new_repo_with(cfg, group_name, name, private, &TemplateChoice::Configured)
+}
+
+/// Which template a new repo starts from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TemplateChoice {
+    /// The group's `template`, else `sync.template`, else none.
+    Configured,
+    /// This git URL.
+    Url(String),
+    /// An empty first commit.
+    None,
+}
+
+/// The template URL a new repo of `grp` uses (group first, then the global default).
+pub fn template_of(cfg: &Config, grp: &Group) -> Option<String> {
+    grp.template
+        .clone()
+        .or_else(|| cfg.sync.template.clone())
+        .filter(|t| !t.trim().is_empty())
+}
+
+/// Creates the repo on the group's forge with the group's rules: owner, mirrors, template,
+/// default branch and extra branches.
+pub fn new_repo_with(
+    cfg: &Config,
+    group_name: &str,
+    name: &str,
+    private: bool,
+    template: &TemplateChoice,
+) -> Result<PathBuf> {
     let grp = group(cfg, group_name)?;
+    url::check_repo_name(name)?;
     let dir = cfg.root_path().join(&grp.name).join(name);
     if dir.exists() {
         bail!("{} already exists", dir.display());
     }
-    let route = grp.route(private);
-    let primary = connect(cfg, &route.primary)?;
-    let remote = primary.api.create_repo(&NewRepo {
-        name: name.into(),
-        owner: org_owner(grp, &route.primary, &primary.login),
-        private,
-        description: String::new(),
-    })?;
-    println!(
-        "created {}/{} on {}",
-        remote.owner, remote.name, route.primary
-    );
-    let local_url = primary.clone_url(&remote)?;
-    let registry_url = primary.registry_url(&remote)?;
-    let wt = init_bare_layout(&dir, &local_url)?;
-    push_initial(&dir, &primary.git_env)?;
-    println!("pushed initial commit; worktree {}", wt.display());
+    let template_url = match template {
+        TemplateChoice::Configured => template_of(cfg, grp),
+        TemplateChoice::Url(u) => Some(u.clone()),
+        TemplateChoice::None => None,
+    };
+    // Fetch the template before anything is created on the forge: a bad template URL must not
+    // leave an empty repo behind.
+    let staged = match &template_url {
+        Some(u) => Some(fetch_template(cfg, u)?),
+        None => None,
+    };
+    let res = (|| -> Result<PathBuf> {
+        let route = grp.route(private);
+        let primary = connect(cfg, &route.primary)?;
+        let remote = primary.api.create_repo(&NewRepo {
+            name: name.into(),
+            owner: org_owner(grp, &route.primary, &primary.login),
+            private,
+            description: String::new(),
+        })?;
+        println!(
+            "created {}/{} on {}",
+            remote.owner, remote.name, route.primary
+        );
+        let branch = grp
+            .default_branch
+            .clone()
+            .or_else(|| staged.as_ref().and_then(|s| s.branch.clone()))
+            .unwrap_or_else(|| "main".into());
+        if let Some(s) = &staged {
+            fill_placeholders(
+                &s.dir,
+                &[
+                    ("name", name.to_string()),
+                    ("namespace", grp.name.clone()),
+                    ("owner", remote.owner.clone()),
+                    ("default_branch", branch.clone()),
+                    ("year", today()[..4].to_string()),
+                    ("date", today()),
+                ],
+            )?;
+        }
+        let local_url = primary.clone_url(&remote)?;
+        let registry_url = primary.registry_url(&remote)?;
+        let init = Initial {
+            branch: branch.clone(),
+            extra_branches: grp.branches.clone(),
+            tree_from: staged.as_ref().map(|s| s.dir.clone()),
+            message: match &template_url {
+                Some(u) => format!("chore: initial commit from template {u}"),
+                None => "chore: initial commit".into(),
+            },
+        };
+        let wt = init_bare_layout_with(&dir, &local_url, &init)?;
+        let mut branches = vec![branch.clone()];
+        branches.extend(grp.branches.iter().filter(|b| **b != branch).cloned());
+        push_branches(&dir, &primary.git_env, &branches)?;
+        println!(
+            "pushed {} ({}); worktree {}",
+            branches.join(", "),
+            if template_url.is_some() {
+                "from the template"
+            } else {
+                "empty initial commit"
+            },
+            wt.display()
+        );
+        if branch != "main" || !grp.branches.is_empty() {
+            let client = crate::forge::Client::new(&primary.cfg, primary.token.clone());
+            if let Err(e) = client.set_default_branch(&remote.owner, &remote.name, &branch) {
+                println!("warning: could not make {branch} the default branch on the forge: {e}");
+            }
+        }
 
-    for mid in &route.mirror_to {
-        match configure_mirror(cfg, grp, &primary, &remote, mid) {
-            Ok(()) => println!("mirror to {mid} configured"),
-            Err(e) => println!("warning: mirror to {mid} not configured: {e}"),
+        for mid in &route.mirror_to {
+            match configure_mirror(cfg, grp, &primary, &remote, mid) {
+                Ok(()) => println!("mirror to {mid} configured"),
+                Err(e) => println!("warning: mirror to {mid} not configured: {e}"),
+            }
+        }
+        register(
+            cfg,
+            &Entry {
+                group: grp.name.clone(),
+                name: name.into(),
+                url: registry_url,
+            },
+        )?;
+        Ok(wt)
+    })();
+    if let Some(s) = staged {
+        let _ = fs::remove_dir_all(&s.dir);
+    }
+    res
+}
+
+/// A template checked out without history, ready to become a first commit.
+struct Staged {
+    dir: PathBuf,
+    /// The template's own default branch.
+    branch: Option<String>,
+}
+
+/// Shallow-clones `u` into a temporary directory and drops its `.git`. A URL on a configured
+/// provider is fetched with that provider's credentials; any other URL without credentials.
+fn fetch_template(cfg: &Config, u: &str) -> Result<Staged> {
+    let base = Config::state_dir()
+        .context("cannot determine state dir")?
+        .join("tmp");
+    fs::create_dir_all(&base)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = base.join(format!("template-{stamp}"));
+    let env = match provider_for_url(cfg, u) {
+        Some((pid, _)) => connect(cfg, pid)
+            .map(|f| f.git_env)
+            .unwrap_or_else(|_| grove_core::git::noninteractive_env()),
+        None => grove_core::git::noninteractive_env(),
+    };
+    with_env(Git::new(&base), &env)
+        .run(&["clone", "-q", "--depth", "1", u, &dir.to_string_lossy()])
+        .with_context(|| format!("cannot fetch the template {u}"))?;
+    let branch = Git::new(&dir)
+        .probe(&["symbolic-ref", "--short", "HEAD"])
+        .ok()
+        .flatten();
+    fs::remove_dir_all(dir.join(".git"))?;
+    Ok(Staged { dir, branch })
+}
+
+/// Replaces `{{key}}` with its value in every text file under `dir` (files over 1 MiB and
+/// binary files are left alone).
+pub fn fill_placeholders(dir: &Path, vars: &[(&str, String)]) -> Result<()> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d)?.filter_map(std::result::Result::ok) {
+            let p = e.path();
+            let ft = e.file_type()?;
+            if ft.is_dir() {
+                if e.file_name() != ".git" {
+                    stack.push(p);
+                }
+                continue;
+            }
+            if !ft.is_file() || e.metadata()?.len() > 1024 * 1024 {
+                continue;
+            }
+            let bytes = fs::read(&p)?;
+            if bytes.contains(&0) {
+                continue;
+            }
+            let Ok(text) = String::from_utf8(bytes) else {
+                continue;
+            };
+            if !text.contains("{{") {
+                continue;
+            }
+            let mut out = text.clone();
+            for (k, v) in vars {
+                out = out.replace(&format!("{{{{{k}}}}}"), v);
+            }
+            if out != text {
+                fs::write(&p, out)?;
+            }
         }
     }
-    register(
-        cfg,
-        &Entry {
-            group: grp.name.clone(),
-            name: name.into(),
-            url: registry_url,
-        },
-    )?;
-    Ok(wt)
+    Ok(())
+}
+
+/// Today's date (UTC) as `YYYY-MM-DD`.
+fn today() -> String {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    // Civil from days (Howard Hinnant).
+    let z = t.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 /// Mirrors `remote` (on `primary`) to `mirror_id`: a push mirror from the primary when it can
@@ -931,6 +1118,67 @@ mod tests {
             archived: false,
             fork: false,
         }
+    }
+
+    #[test]
+    fn placeholders_are_filled_in_text_files_only() {
+        let tmp = crate::test_tmp::TempDir::new("grove-placeholders");
+        let d = tmp.path();
+        fs::create_dir_all(d.join("docs")).unwrap();
+        fs::write(
+            d.join("README.md"),
+            "# {{name}} in {{namespace}} (${{ github.sha }})",
+        )
+        .unwrap();
+        fs::write(d.join("docs/x.txt"), "{{unknown}} {{name}}").unwrap();
+        fs::write(d.join("bin"), b"{{name}}\0").unwrap();
+        fill_placeholders(d, &[("name", "api".into()), ("namespace", "work".into())]).unwrap();
+        assert_eq!(
+            fs::read_to_string(d.join("README.md")).unwrap(),
+            "# api in work (${{ github.sha }})"
+        );
+        assert_eq!(
+            fs::read_to_string(d.join("docs/x.txt")).unwrap(),
+            "{{unknown}} api"
+        );
+        assert_eq!(fs::read(d.join("bin")).unwrap(), b"{{name}}\0");
+    }
+
+    #[test]
+    fn auto_clone_skips_archived_forks_excluded_and_ignored() {
+        let mut cfg = Config::parse(
+            "[machine]\nname=\"a\"\n[root]\npath=\"/x\"\n[providers.p]\nkind=\"github\"\n[[groups]]\nname=\"g\"\nprimary=\"p\"\nauto_clone_exclude=[\"Skip\"]\n",
+        )
+        .unwrap();
+        let grp = cfg.groups[0].clone();
+        let mut arch = r("o", "old", true);
+        arch.archived = true;
+        let mut fork = r("o", "fork", true);
+        fork.fork = true;
+        let scan = Scan {
+            forges: Vec::new(),
+            missing: vec![
+                (r("o", "keep", true), 0),
+                (arch, 0),
+                (fork, 0),
+                (r("o", "skip", true), 0),
+                (r("o", "gone", true), 0),
+            ],
+            plain: Vec::new(),
+        };
+        let names = |c: &Config| -> Vec<String> {
+            auto_clone_candidates(c, &grp, &scan, &["G/Gone".to_string()])
+                .iter()
+                .map(|(r, _)| r.name.clone())
+                .collect()
+        };
+        assert_eq!(names(&cfg), ["keep"]);
+        cfg.sync.auto_clone_archived = true;
+        cfg.sync.auto_clone_forks = true;
+        assert_eq!(names(&cfg), ["keep", "old", "fork"]);
+        assert!(auto_clone_on(&cfg, &grp));
+        cfg.sync.auto_clone = false;
+        assert!(!auto_clone_on(&cfg, &grp));
     }
 
     #[test]

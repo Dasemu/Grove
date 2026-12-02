@@ -171,7 +171,7 @@ fn flag_spec(sub: &str) -> (&'static [&'static str], &'static [&'static str]) {
                 "--url",
             ],
         ),
-        "new" => (&["--public"], &["--open"]),
+        "new" => (&["--public", "--no-template"], &["--open"]),
         "open" => (&[], &["--with"]),
         "group" => (
             &["--replace", "--no-materialize"],

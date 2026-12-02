@@ -835,3 +835,42 @@ fn every_repo_gets_a_pass_when_a_cycle_takes_longer_than_the_interval() {
     });
     d.shutdown();
 }
+
+#[test]
+fn reload_picks_up_a_new_group_without_restart() {
+    let w = world("reload", &["pca"]);
+    let root = w.base.join("pca");
+    let text = |groups: &str| {
+        format!(
+            "[machine]\nname = \"pca\"\n[root]\npath = \"{}\"\n{GROUP}{groups}[sync]\nsnapshots = \"all\"\nsnapshot_debounce_ms = 200\nfetch_interval_s = 3600\nauto_clone = false\n",
+            root.display()
+        )
+    };
+    let cfg_path = w.base.join("pca-config.toml");
+    fs::write(&cfg_path, text("")).unwrap();
+    let mut st = settings(&w, "pca");
+    st.config_path = Some(cfg_path.clone());
+    let sock = st.socket.clone();
+    let d = Daemon::start(Config::load(&cfg_path).unwrap(), st).unwrap();
+    wait_until("initial repo listed", 10, || repo_paths(&sock).len() == 1);
+
+    // A second namespace with a repo in it, added to the file while the daemon runs.
+    bare_layout(&root.join("h/other"), &w.remote);
+    fs::write(
+        &cfg_path,
+        text("[[groups]]\nname = \"h\"\nprimary = \"p\"\n"),
+    )
+    .unwrap();
+    let r = ipc::request(&sock, &json!({"v":1,"cmd":"reload"})).unwrap();
+    assert_eq!(r["data"], "reloading", "{r}");
+    wait_until("repo of the new group managed", 10, || {
+        repo_paths(&sock).contains(&root.join("h/other").display().to_string())
+    });
+
+    // A broken file is refused and the running config stays.
+    fs::write(&cfg_path, "not toml [").unwrap();
+    let r = ipc::request(&sock, &json!({"v":1,"cmd":"reload"})).unwrap();
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(repo_paths(&sock).len(), 2);
+    d.shutdown();
+}

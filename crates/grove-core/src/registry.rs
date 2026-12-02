@@ -174,6 +174,32 @@ fn clone_steps(
 /// Creates a brand new local repo in the bare layout with an initial empty commit on `main`,
 /// pointing at `url`. Nothing is pushed here.
 pub fn init_bare_layout(dir: &Path, url: &str) -> Result<PathBuf, GitError> {
+    init_bare_layout_with(
+        dir,
+        url,
+        &Initial {
+            branch: "main".into(),
+            extra_branches: Vec::new(),
+            tree_from: None,
+            message: "chore: initial commit".into(),
+        },
+    )
+}
+
+/// What the first commit of a new repo holds and which branches it starts with.
+#[derive(Debug, Clone)]
+pub struct Initial {
+    /// Default branch (gets the first worktree).
+    pub branch: String,
+    /// More branches at the same commit, each with its own worktree.
+    pub extra_branches: Vec<String>,
+    /// A directory whose files (not its `.git`) become the first commit; `None` = empty tree.
+    pub tree_from: Option<PathBuf>,
+    pub message: String,
+}
+
+/// [`init_bare_layout`] with a chosen default branch, extra branches and initial files.
+pub fn init_bare_layout_with(dir: &Path, url: &str, init: &Initial) -> Result<PathBuf, GitError> {
     let _busy = crate::busy::BusyGuard::acquire(dir)?;
     let bare = dir.join(".bare");
     let g = Git::new(dir);
@@ -182,35 +208,72 @@ pub fn init_bare_layout(dir: &Path, url: &str) -> Result<PathBuf, GitError> {
         "-q",
         "--bare",
         "-b",
-        "main",
+        &init.branch,
         &bare.to_string_lossy(),
     ])?;
     let b = Git::new(&bare);
     b.run(&["remote", "add", "origin", url])?;
     ensure_fetch_refspec(&bare, "origin")?;
-    // `hash-object -t tree` on an empty file writes the empty tree object.
-    let tree = b.run(&["hash-object", "-t", "tree", "-w", "/dev/null"])?;
+    let tree = match &init.tree_from {
+        // `hash-object -t tree` on an empty file writes the empty tree object.
+        None => b.run(&["hash-object", "-t", "tree", "-w", "/dev/null"])?,
+        Some(src) => {
+            // A throwaway index, so nothing of the user's is touched; `-f` keeps files the
+            // template tracks even if its own .gitignore matches them.
+            let index = dir.join(".grove-template-index");
+            let b = Git::new(src)
+                .with_env("GIT_DIR", bare.to_string_lossy())
+                .with_env("GIT_INDEX_FILE", index.to_string_lossy())
+                .with_env("GIT_WORK_TREE", src.to_string_lossy());
+            let r = b
+                .run(&["add", "-A", "-f", "."])
+                .and_then(|_| b.run(&["write-tree"]));
+            let _ = fs::remove_file(&index);
+            r?
+        }
+    };
     let commit = b
         .with_env("GIT_AUTHOR_NAME", "grove")
         .with_env("GIT_AUTHOR_EMAIL", "grove@localhost")
         .with_env("GIT_COMMITTER_NAME", "grove")
         .with_env("GIT_COMMITTER_EMAIL", "grove@localhost")
-        .run(&["commit-tree", &tree, "-m", "chore: initial commit"])?;
+        .run(&["commit-tree", &tree, "-m", &init.message])?;
     let b = Git::new(&bare);
-    b.run(&["update-ref", "refs/heads/main", &commit])?;
-    let name = dir_name("main", &[]);
-    let wt = dir.join(&name);
-    b.run(&["worktree", "add", "-q", &wt.to_string_lossy(), "main"])?;
-    Ok(wt)
+    let mut taken: Vec<String> = Vec::new();
+    let mut first = None;
+    for br in std::iter::once(&init.branch).chain(init.extra_branches.iter()) {
+        if taken.iter().any(|t| t == br) {
+            continue;
+        }
+        b.run(&["update-ref", &format!("refs/heads/{br}"), &commit])?;
+        let names: Vec<&str> = taken.iter().map(String::as_str).collect();
+        let name = dir_name(br, &names);
+        let wt = dir.join(&name);
+        b.run(&["worktree", "add", "-q", &wt.to_string_lossy(), br])?;
+        taken.push(name);
+        first.get_or_insert(wt);
+    }
+    Ok(first.unwrap_or_else(|| dir.join(dir_name(&init.branch, &[]))))
 }
 
-/// Pushes `main` of a freshly initialised layout and sets the upstream.
 pub fn push_initial(dir: &Path, envs: &[(String, String)]) -> Result<(), GitError> {
+    push_branches(dir, envs, &["main".to_string()])
+}
+
+/// Pushes `branches` of a new repo, one push each and in order, so a forge that takes the first
+/// pushed branch as the default one picks the first of the list.
+pub fn push_branches(
+    dir: &Path,
+    envs: &[(String, String)],
+    branches: &[String],
+) -> Result<(), GitError> {
     let mut g = Git::new(dir.join(".bare"));
     for (k, v) in envs {
         g = g.with_env(k, v);
     }
-    g.run(&["push", "-q", "-u", "origin", "main"])?;
+    for b in branches {
+        g.run(&["push", "-q", "-u", "origin", b])?;
+    }
     Ok(())
 }
 
@@ -218,6 +281,41 @@ pub fn push_initial(dir: &Path, envs: &[(String, String)]) -> Result<(), GitErro
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn initial_layout_takes_template_files_branch_and_extra_branches() {
+        let tmp = crate::test_tmp::TempDir::new("init-tpl");
+        let src = tmp.path().join("tpl");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("README.md"), "# x\n").unwrap();
+        fs::write(src.join("sub/a.txt"), "a\n").unwrap();
+        fs::write(src.join(".gitignore"), "sub/\n").unwrap();
+        let dir = tmp.path().join("repo");
+        let wt = init_bare_layout_with(
+            &dir,
+            "https://example.invalid/o/r.git",
+            &Initial {
+                branch: "trunk".into(),
+                extra_branches: vec!["development".into(), "trunk".into()],
+                tree_from: Some(src),
+                message: "chore: from template".into(),
+            },
+        )
+        .unwrap();
+        assert!(wt.ends_with("trunk"));
+        assert_eq!(fs::read_to_string(wt.join("sub/a.txt")).unwrap(), "a\n");
+        let bare = Git::new(dir.join(".bare"));
+        let heads = bare
+            .run(&["for-each-ref", "--format=%(refname:short)", "refs/heads"])
+            .unwrap();
+        assert_eq!(heads.lines().collect::<Vec<_>>(), ["development", "trunk"]);
+        assert_eq!(
+            bare.run(&["log", "-1", "--format=%s", "trunk"]).unwrap(),
+            "chore: from template"
+        );
+        assert!(dir.join("development/README.md").exists());
+        assert!(!dir.join(".grove-template-index").exists());
+    }
 
     #[test]
     fn rollback_that_cannot_remove_everything_leaves_a_stage_marker() {

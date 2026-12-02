@@ -136,6 +136,10 @@ thread_local! {
 /// Bumped whenever the view or the repository changes, so late answers are dropped.
 static GEN: AtomicU64 = AtomicU64::new(0);
 
+/// Bumped only when another repository is opened: answers about the repository itself (its
+/// branches) stay valid while its tabs change.
+static REPO_GEN: AtomicU64 = AtomicU64::new(0);
+
 fn bump() -> u64 {
     GEN.fetch_add(1, Ordering::SeqCst) + 1
 }
@@ -160,6 +164,17 @@ fn bg<T: Send + 'static>(
     work: impl FnOnce(&Config) -> anyhow::Result<T> + Send + 'static,
     done: impl FnOnce(&MainWindow, anyhow::Result<T>) + Send + 'static,
 ) {
+    bg_on(&GEN, weak, epoch_id, work, done)
+}
+
+/// [`bg`] checked against another counter.
+fn bg_on<T: Send + 'static>(
+    counter: &'static AtomicU64,
+    weak: &Weak<MainWindow>,
+    epoch_id: u64,
+    work: impl FnOnce(&Config) -> anyhow::Result<T> + Send + 'static,
+    done: impl FnOnce(&MainWindow, anyhow::Result<T>) + Send + 'static,
+) {
     let cfg = match load_config() {
         Ok(c) => c,
         Err(e) => {
@@ -175,7 +190,7 @@ fn bg<T: Send + 'static>(
         let r = work(&cfg);
         let _ = slint::invoke_from_event_loop(move || {
             busy(&weak, -1);
-            if epoch_id != current() {
+            if epoch_id != counter.load(Ordering::SeqCst) {
                 return;
             }
             if let Some(ui) = weak.upgrade() {
@@ -261,7 +276,8 @@ pub fn ago(s: &str) -> String {
         0..=59 => "just now".into(),
         60..=3599 => format!("{} min ago", d / 60),
         3600..=86_399 => format!("{} h ago", d / 3600),
-        86_400..=2_591_999 => format!("{} days ago", d / 86_400),
+        86_400..=172_799 => "1 day ago".into(),
+        172_800..=2_591_999 => format!("{} days ago", d / 86_400),
         _ => s.get(0..10).unwrap_or(s).to_string(),
     }
 }
@@ -804,7 +820,7 @@ fn set_ns_info(ui: &MainWindow, cfg: &Config, name: &str) {
     });
 }
 
-fn open_ns(ctx: &Ctx, name: &str) {
+pub fn open_ns(ctx: &Ctx, name: &str) {
     let Some(ui) = ctx.weak.upgrade() else { return };
     bump();
     let name = crate::model::group_name(name).to_string();
@@ -818,12 +834,13 @@ fn open_ns(ctx: &Ctx, name: &str) {
 }
 
 /// Opens a repository by key (`pid|owner|name|group`).
-fn open_repo(ctx: &Ctx, key: &str, tab: &str) {
+pub fn open_repo(ctx: &Ctx, key: &str, tab: &str) {
     let Some(ui) = ctx.weak.upgrade() else { return };
     let Some((pid, owner, name, group)) = parse_key(key) else {
         return;
     };
     bump();
+    REPO_GEN.fetch_add(1, Ordering::SeqCst);
     let found = HS.with(|h| {
         h.borrow()
             .projects
@@ -894,8 +911,9 @@ fn target() -> Option<Target> {
 
 fn load_branches(ctx: &Ctx) {
     let Some(t) = target() else { return };
-    let epoch_id = current();
-    bg(
+    let epoch_id = REPO_GEN.load(Ordering::SeqCst);
+    bg_on(
+        &REPO_GEN,
         &ctx.weak,
         epoch_id,
         move |cfg| {
@@ -1927,12 +1945,21 @@ fn open_url(u: &str) {
         .spawn();
 }
 
+/// Opens pull request or issue `n` of the open repository (`tab`: `pulls` or `issues`).
+pub fn open_item(ctx: &Ctx, tab: &str, n: u64) {
+    match tab {
+        "pulls" => open_pr(ctx, n),
+        "issues" => open_issue(ctx, n),
+        _ => {}
+    }
+}
+
 /// Called when the main window switches views.
 pub fn on_view(ctx: &Ctx, view: &str) {
     match view {
         "home" => refresh(ctx, false, true),
         "projects" => refresh(ctx, false, false),
-        "accounts" => {}
+        "accounts" => refresh_accounts(ctx),
         _ => {}
     }
 }

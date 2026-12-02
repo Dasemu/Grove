@@ -802,6 +802,20 @@ fn pass(
     if !offline && purge_if_gone(repo, cfg, st, &result, gone_since, ctx) {
         return 0;
     }
+    // Removed (or moved away) while the pass ran: its git errors are about a repo that no longer
+    // exists, and rediscovery reports the removal. A deletion still in progress can leave
+    // `.bare/HEAD` for a moment after the worktree metadata is gone, so a failed pass looks
+    // again shortly before reporting.
+    let failed = match &result {
+        Err(_) => true,
+        Ok(r) => r.fetch_error.is_some() || r.worktrees.iter().any(|w| !w.errors.is_empty()),
+    };
+    if failed && is_ready(repo) {
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    if !is_ready(repo) {
+        return 0;
+    }
     let mut shared = ctx.shared.lock().unwrap();
     // The repo may have been dropped by a rediscovery while the pass ran.
     let Some(status) = shared.repos.get_mut(repo) else {
