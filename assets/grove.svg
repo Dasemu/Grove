@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- Grove: a tree drawn as a git graph (a trunk that branches into commits). -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1f7a4d"/>
+      <stop offset="1" stop-color="#0e3d27"/>
+    </linearGradient>
+    <linearGradient id="leaf" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#b6f5cf"/>
+      <stop offset="1" stop-color="#5fd99a"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#bg)"/>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="none" stroke="#ffffff" stroke-opacity="0.12" stroke-width="4"/>
+  <g fill="none" stroke="#e9fff2" stroke-width="14" stroke-linecap="round" stroke-linejoin="round">
+    <!-- trunk -->
+    <path d="M128 212 L128 92"/>
+    <!-- branches -->
+    <path d="M128 170 C128 140 82 142 82 112"/>
+    <path d="M128 148 C128 120 174 124 174 96"/>
+  </g>
+  <!-- roots -->
+  <path d="M92 212 L164 212" stroke="#e9fff2" stroke-opacity="0.55" stroke-width="10" stroke-linecap="round"/>
+  <!-- commits: the canopy -->
+  <g fill="url(#leaf)" stroke="#0e3d27" stroke-width="6">
+    <circle cx="128" cy="70" r="26"/>
+    <circle cx="82" cy="100" r="20"/>
+    <circle cx="174" cy="86" r="20"/>
+  </g>
+</svg>

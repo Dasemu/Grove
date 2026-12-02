@@ -14,6 +14,7 @@ mod model;
 #[cfg(test)]
 #[path = "../../../test-support/tmp.rs"]
 mod test_tmp;
+mod theme;
 mod tray;
 
 use anyhow::{Context, Result};
@@ -400,6 +401,25 @@ fn render(ui: &MainWindow) {
                 r
             })
             .collect();
+        // Home's "Sync" list: every worktree that is not simply synced.
+        let sync_rows: Vec<SyncRow> = repos
+            .iter()
+            .flat_map(|r| {
+                r.wts
+                    .iter()
+                    .filter(|w| w.state != "synced")
+                    .map(|w| SyncRow {
+                        repo: r.name.clone(),
+                        path: r.path.clone(),
+                        branch: w.branch.clone(),
+                        state: w.state.clone(),
+                        label: w.label.clone(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        ui.global::<Hub>()
+            .set_sync_rows(ModelRc::from(Rc::new(VecModel::from(sync_rows))));
         ui.set_repos(ModelRc::from(Rc::new(VecModel::from(repos))));
 
         // The activity log is only built while its view is open.
@@ -1533,6 +1553,17 @@ fn run() -> Result<()> {
     };
     wire(&ui, &ctx);
     hub::wire(&ui, &ctx, core.bridge.config.clone());
+    ui.invoke_set_dark(theme::load_dark());
+    ui.on_toggle_theme({
+        let w = ui.as_weak();
+        move || {
+            if let Some(ui) = w.upgrade() {
+                let dark = !ui.global::<Theme>().get_dark();
+                ui.invoke_set_dark(dark);
+                theme::save_dark(dark);
+            }
+        }
+    });
     if let Some(v) = arg("--view") {
         // Start on a given view (`repo:<path>` for a repository); handy for screenshots.
         match v.split_once(':') {
@@ -1558,6 +1589,10 @@ fn run() -> Result<()> {
             }
         }
         _ => hub::on_view(&ctx, &ui.get_view()),
+    }
+    // The sidebar (account, top repositories) needs the project list whatever the first view.
+    if ui.get_view() != "home" {
+        hub::on_view(&ctx, "home");
     }
 
     // Tray actions arrive on the tray's thread.
