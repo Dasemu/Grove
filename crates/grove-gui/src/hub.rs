@@ -140,6 +140,10 @@ static GEN: AtomicU64 = AtomicU64::new(0);
 /// branches) stay valid while its tabs change.
 static REPO_GEN: AtomicU64 = AtomicU64::new(0);
 
+/// Never bumped: the project list and the inbox feed the sidebar and Home whatever screen is
+/// open, so their answers are never stale.
+static LIST_GEN: AtomicU64 = AtomicU64::new(0);
+
 fn bump() -> u64 {
     GEN.fetch_add(1, Ordering::SeqCst) + 1
 }
@@ -708,7 +712,77 @@ fn set_projects(ui: &MainWindow) {
         ));
         hub.set_inbox(inbox_rows(&h.inbox, None));
         hub.set_ns_inbox(inbox_rows(&h.inbox, Some(&ns_name)));
+        // Home: pull requests and issues apart, five of each unless expanded.
+        let rows: Vec<InboxRow> = inbox_rows(&h.inbox, None).iter().collect();
+        let (pulls, issues): (Vec<InboxRow>, Vec<InboxRow>) =
+            rows.into_iter().partition(|r| r.is_pull);
+        hub.set_pulls_total(pulls.len() as i32);
+        hub.set_issues_total(issues.len() as i32);
+        let cut = |v: Vec<InboxRow>, all: bool| -> Vec<InboxRow> {
+            if all {
+                v
+            } else {
+                v.into_iter().take(HOME_ROWS).collect()
+            }
+        };
+        hub.set_home_pulls(model(cut(pulls, hub.get_pulls_all())));
+        hub.set_home_issues(model(cut(issues, hub.get_issues_all())));
     });
+    set_account(ui);
+}
+
+/// Rows per list on Home before "View all".
+const HOME_ROWS: usize = 5;
+
+/// The account block of the sidebar and the greeting on Home, from the connected providers.
+fn set_account(ui: &MainWindow) {
+    let hub = ui.global::<Hub>();
+    let logins: Vec<String> = {
+        let c = conns().lock().unwrap();
+        let mut v: Vec<String> = c.values().map(|x| x.login.clone()).collect();
+        v.sort();
+        v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        v
+    };
+    let machine = ui.get_machine().to_string();
+    let name = logins.first().cloned().unwrap_or_else(|| {
+        if machine.is_empty() {
+            "Grove".to_string()
+        } else {
+            machine.clone()
+        }
+    });
+    hub.set_account_initial(
+        name.chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_default()
+            .into(),
+    );
+    let sub = match (logins.len(), machine.is_empty()) {
+        (0, true) => "No account connected".to_string(),
+        (0, false) => format!("Machine {machine}"),
+        (1, true) => "1 forge account".to_string(),
+        (1, false) => format!("1 forge account · {machine}"),
+        (n, true) => format!("{n} forge accounts"),
+        (n, false) => format!("{n} forge accounts · {machine}"),
+    };
+    hub.set_account_sub(sub.into());
+    let hour = (now() + crate::utc_offset_s()).rem_euclid(86_400) / 3600;
+    let part = match hour {
+        5..=11 => "Good morning",
+        12..=19 => "Good afternoon",
+        _ => "Good evening",
+    };
+    hub.set_greeting(
+        if logins.is_empty() {
+            format!("{part}!")
+        } else {
+            format!("{part}, {name}!")
+        }
+        .into(),
+    );
+    hub.set_account_name(name.into());
 }
 
 /// Lists projects (cached for a while unless `force`) and, with `inbox`, the open items.
@@ -726,10 +800,10 @@ fn refresh(ctx: &Ctx, force: bool, inbox: bool) {
     let reuse = fresh && !force;
     let hub = ui.global::<Hub>();
     hub.set_error("".into());
-    let epoch_id = current();
-    bg(
+    bg_on(
+        &LIST_GEN,
         &ctx.weak,
-        epoch_id,
+        0,
         move |cfg| {
             let (projects, mut errors) = if reuse {
                 (cached, Vec::new())
@@ -814,9 +888,12 @@ fn set_ns_info(ui: &MainWindow, cfg: &Config, name: &str) {
             "off"
         }
         .into(),
-        snapshots: format!("{:?}", g.snapshots.unwrap_or(cfg.sync.snapshots))
-            .to_lowercase()
-            .into(),
+        snapshots: match g.snapshots.unwrap_or(cfg.sync.snapshots) {
+            grove_core::config::SnapshotPolicy::PrivateOnly => "private repos only",
+            grove_core::config::SnapshotPolicy::All => "all repos",
+            grove_core::config::SnapshotPolicy::None => "never",
+        }
+        .into(),
     });
 }
 
@@ -1999,6 +2076,12 @@ pub fn wire(ui: &MainWindow, ctx: &Ctx, config_path: Option<PathBuf>) {
     hub.on_refresh_home(move || refresh(&c, true, true));
     let c = ctx.clone();
     hub.on_refresh_projects(move |force| refresh(&c, force, false));
+    let w = ui.as_weak();
+    hub.on_home_lists(move || {
+        if let Some(ui) = w.upgrade() {
+            set_projects(&ui);
+        }
+    });
     let c = ctx.clone();
     hub.on_open_ns(move |n| open_ns(&c, &n));
     let c = ctx.clone();

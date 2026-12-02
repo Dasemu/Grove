@@ -3,7 +3,7 @@
 // from Rust through the `Hub` global; the components only lay it out and report clicks.
 
 import { Button, CheckBox, ComboBox, LineEdit, Palette, TextEdit } from "std-widgets.slint";
-import { Out, Tone, Card, Badge, H1, Muted, Term } from "common.slint";
+import { Out, Tone, Theme, Card, Badge, H1, Muted, Term, Icon } from "common.slint";
 
 export struct MdLine {
     kind: string,
@@ -127,6 +127,14 @@ export struct NsInfo {
     snapshots: string,
 }
 
+export struct SyncRow {
+    repo: string,
+    path: string,
+    branch: string,
+    state: string,
+    label: string,
+}
+
 export struct ChangeRow {
     path: string,
     status: string,
@@ -141,8 +149,19 @@ export global Hub {
 
     // ---- home ----
     in property <[InboxRow]> inbox;
+    in property <[InboxRow]> home-pulls;
+    in property <[InboxRow]> home-issues;
+    in property <int> pulls-total;
+    in property <int> issues-total;
+    in-out property <bool> pulls-all;
+    in-out property <bool> issues-all;
     in property <[RepoCard]> recent;
+    in property <[SyncRow]> sync-rows;
     in property <string> home-note;
+    in property <string> greeting: "Welcome back!";
+    in property <string> account-name;
+    in property <string> account-sub;
+    in property <string> account-initial;
 
     // ---- projects ----
     in property <[RepoCard]> projects;
@@ -212,6 +231,7 @@ export global Hub {
     // ---- callbacks ----
     callback navigate(string);
     callback refresh-home();
+    callback home-lists();
     callback refresh-projects(bool);
     callback open-ns(string);
     callback open-repo(string);
@@ -258,7 +278,7 @@ export global Hub {
 component Clickable inherits Rectangle {
     callback clicked;
     border-radius: 6px;
-    background: ta.has-hover ? Palette.foreground.with-alpha(0.06) : transparent;
+    background: ta.has-hover ? Theme.hover : transparent;
     ta := TouchArea {
         clicked => {
             root.clicked();
@@ -273,12 +293,20 @@ component Tab inherits Rectangle {
     height: 30px;
     width: label.preferred-width + 24px;
     border-radius: 6px;
-    background: active ? Palette.accent-background.with-alpha(0.22) : ta.has-hover ? Palette.foreground.with-alpha(0.08) : transparent;
+    background: active ? Theme.selected : ta.has-hover ? Theme.hover : transparent;
+    if root.active: Rectangle {
+        y: parent.height - 2px;
+        height: 2px;
+        x: 8px;
+        width: parent.width - 16px;
+        background: #f78166;
+    }
     label := Text {
         text: root.text;
         vertical-alignment: center;
         horizontal-alignment: center;
-        font-weight: root.active ? 700 : 400;
+        color: Theme.fg;
+        font-weight: root.active ? 600 : 400;
     }
 
     ta := TouchArea {
@@ -427,7 +455,7 @@ component RepoRow inherits Rectangle {
                     overflow: elide;
                 }
                 Muted {
-                    text: r.owner + " · updated " + r.updated + (r.issues > 0 ? " · " + r.issues + " open issues" : "");
+                    text: r.owner + " · updated " + r.updated + (r.issues == 1 ? " · 1 open issue" : r.issues > 1 ? " · " + r.issues + " open issues" : "");
                     font-size: 11px;
                 }
             }
@@ -641,58 +669,361 @@ component Composer inherits VerticalLayout {
 
 // ---------- screens ----------
 
-export component HomeView inherits VerticalLayout {
-    spacing: 12px;
-    alignment: start;
-    HorizontalLayout {
-        spacing: 8px;
-        H1 {
-            title: "Home";
-            sub: "Open pull requests and issues that need you, and your most recently active repositories.";
+// A round avatar with an initial (no images are downloaded).
+export component Avatar inherits Rectangle {
+    in property <string> initial;
+    in property <length> size: 32px;
+    width: size;
+    height: size;
+    border-radius: size / 2;
+    background: Theme.accent.with-alpha(0.25);
+    border-width: 1px;
+    border-color: Theme.border;
+    Text {
+        text: root.initial;
+        color: Theme.fg;
+        font-weight: 700;
+        font-size: root.size * 0.45;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// A bordered list with rows separated by lines, like GitHub's dashboard lists.
+component ListFrame inherits Rectangle {
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: Theme.surface;
+    clip: true;
+    VerticalLayout {
+        padding: 0px;
+        spacing: 0px;
+        @children
+    }
+}
+
+component SectionTitle inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> action;
+    callback act();
+    spacing: 8px;
+    padding-top: 10px;
+    Text {
+        text: root.title;
+        font-size: 15px;
+        font-weight: 600;
+        color: Theme.fg;
+        vertical-alignment: center;
+    }
+
+    Rectangle {
+        horizontal-stretch: 1;
+    }
+
+    if root.action != "": Text {
+        text: root.action;
+        color: Theme.accent;
+        font-size: 13px;
+        vertical-alignment: center;
+        TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                root.act();
+            }
+        }
+    }
+}
+
+component DashRow inherits Rectangle {
+    in property <InboxRow> i;
+    in property <bool> first;
+    height: row.preferred-height;
+    background: ta.has-hover ? Theme.hover : transparent;
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            Hub.open-inbox(i.key, i.number, i.is-pull);
+        }
+    }
+
+    if !root.first: Rectangle {
+        y: 0px;
+        height: 1px;
+        background: Theme.border;
+    }
+    row := HorizontalLayout {
+        padding: 14px;
+        padding-top: 12px;
+        padding-bottom: 12px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: start;
+            padding-top: 3px;
+            Icon {
+                kind: i.is-pull ? "pull" : "issue";
+                tint: Theme.open;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 3px;
+            Text {
+                text: i.title;
+                font-size: 15px;
+                font-weight: 600;
+                color: Theme.fg;
+                overflow: elide;
+            }
+
+            Text {
+                text: i.repo + "#" + i.number + " · Opened by " + i.author + " · Updated " + i.updated;
+                font-size: 12px;
+                color: Theme.muted;
+                overflow: elide;
+            }
         }
 
         VerticalLayout {
             alignment: center;
-            Button {
-                text: Hub.loading ? "Loading…" : "Refresh";
-                enabled: !Hub.loading;
-                clicked => {
-                    Hub.refresh-home();
-                }
+            Badge {
+                text: i.reason;
+                key: i.reason == "review requested" ? "bad" : i.reason == "assigned" ? "warn" : "muted";
             }
         }
     }
+}
 
-    if Hub.error != "": Text {
-        text: Hub.error;
-        color: #d9483b;
-        overflow: elide;
-    }
-    if Hub.home-note != "": Muted {
-        text: Hub.home-note;
-    }
-    Card {
-        Text {
-            text: "Needs attention (" + Hub.inbox.length + ")";
-            font-weight: 700;
+export component HomeView inherits HorizontalLayout {
+    in property <[string]> namespaces;
+    callback create(string, string, bool);
+    callback goto(string);
+    callback open-sync(string);
+    alignment: center;
+    VerticalLayout {
+        max-width: 940px;
+        horizontal-stretch: 1;
+        spacing: 14px;
+        alignment: start;
+        padding-top: 18px;
+
+        // greeting
+        HorizontalLayout {
+            spacing: 12px;
+            Avatar {
+                initial: Hub.account-initial;
+                size: 34px;
+            }
+
+            Text {
+                text: Hub.greeting;
+                font-size: 24px;
+                font-weight: 600;
+                color: Theme.fg;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: Hub.loading ? "Loading…" : "Refresh";
+                    enabled: !Hub.loading;
+                    clicked => {
+                        Hub.refresh-home();
+                    }
+                }
+            }
         }
 
-        if Hub.inbox.length == 0 && !Hub.loading: Muted {
-            text: "Nothing open: no review requests, assignments or open items in your namespaces.";
-        }
-        for i in Hub.inbox: InboxLine {
-            i: i;
-        }
-    }
+        // quick create, in the place of GitHub's "Ask anything" box
+        Rectangle {
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.border;
+            background: Theme.subtle;
+            height: box.preferred-height;
+            box := VerticalLayout {
+                padding: 12px;
+                spacing: 10px;
+                repo-name := LineEdit {
+                    placeholder-text: "Create a repository: type its name";
+                    accepted => {
+                        if self.text != "" && ns.current-value != "" {
+                            root.create(ns.current-value, self.text, vis.current-index == 1);
+                            self.text = "";
+                        }
+                    }
+                }
 
-    Text {
-        text: "Recently active";
-        font-weight: 700;
-        font-size: 15px;
-    }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Icon {
+                        kind: "plus";
+                        y: (parent.height - self.height) / 2;
+                    }
 
-    for r in Hub.recent: RepoRow {
-        r: r;
+                    ns := ComboBox {
+                        width: 200px;
+                        model: root.namespaces;
+                        current-value: root.namespaces.length > 0 ? root.namespaces[0] : "";
+                    }
+
+                    vis := ComboBox {
+                        width: 120px;
+                        model: ["Private", "Public"];
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+
+                    Button {
+                        text: "Create";
+                        primary: true;
+                        enabled: repo-name.text != "" && ns.current-value != "";
+                        clicked => {
+                            root.create(ns.current-value, repo-name.text, vis.current-index == 1);
+                            repo-name.text = "";
+                        }
+                    }
+                }
+            }
+        }
+
+        if Hub.error != "": Text {
+            text: Hub.error;
+            color: Theme.closed;
+            overflow: elide;
+        }
+        if Hub.home-note != "": Muted {
+            text: Hub.home-note;
+            font-size: 12px;
+        }
+
+        // sync: worktrees that need a look, like GitHub's "Agent sessions"
+        if Hub.sync-rows.length > 0: SectionTitle {
+            title: "Sync";
+            action: "View all";
+            act => {
+                root.goto("repos");
+            }
+        }
+        if Hub.sync-rows.length > 0: ListFrame {
+            for w[k] in Hub.sync-rows: Rectangle {
+                height: srow.preferred-height;
+                background: sta.has-hover ? Theme.hover : transparent;
+                sta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.open-sync(w.path);
+                    }
+                }
+
+                if k > 0: Rectangle {
+                    y: 0px;
+                    height: 1px;
+                    background: Theme.border;
+                }
+                srow := HorizontalLayout {
+                    padding: 14px;
+                    padding-top: 12px;
+                    padding-bottom: 12px;
+                    spacing: 12px;
+                    VerticalLayout {
+                        alignment: start;
+                        padding-top: 3px;
+                        Icon {
+                            kind: "sync";
+                            tint: Tone.of(w.state);
+                        }
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 3px;
+                        Text {
+                            text: w.repo + " · " + w.branch;
+                            font-size: 15px;
+                            font-weight: 600;
+                            color: Theme.fg;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: w.path;
+                            font-size: 12px;
+                            color: Theme.muted;
+                            overflow: elide;
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        Badge {
+                            text: w.label;
+                            key: w.state;
+                        }
+                    }
+                }
+            }
+        }
+
+        SectionTitle {
+            title: "Pull requests";
+            action: Hub.pulls-total > Hub.home-pulls.length ? "View all (" + Hub.pulls-total + ")" : Hub.pulls-all && Hub.pulls-total > 5 ? "Show less" : "";
+            act => {
+                Hub.pulls-all = !Hub.pulls-all;
+                Hub.home-lists();
+            }
+        }
+
+        ListFrame {
+            if Hub.home-pulls.length == 0: Rectangle {
+                height: 56px;
+                Text {
+                    text: Hub.loading ? "Loading…" : "No open pull requests need you.";
+                    color: Theme.muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+            for p[k] in Hub.home-pulls: DashRow {
+                i: p;
+                first: k == 0;
+            }
+        }
+
+        SectionTitle {
+            title: "Issues";
+            action: Hub.issues-total > Hub.home-issues.length ? "View all (" + Hub.issues-total + ")" : Hub.issues-all && Hub.issues-total > 5 ? "Show less" : "";
+            act => {
+                Hub.issues-all = !Hub.issues-all;
+                Hub.home-lists();
+            }
+        }
+
+        ListFrame {
+            if Hub.home-issues.length == 0: Rectangle {
+                height: 56px;
+                Text {
+                    text: Hub.loading ? "Loading…" : "No open issues need you.";
+                    color: Theme.muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+            for p[k] in Hub.home-issues: DashRow {
+                i: p;
+                first: k == 0;
+            }
+        }
+
+        Rectangle {
+            height: 20px;
+        }
     }
 }
 

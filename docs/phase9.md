@@ -269,3 +269,23 @@ real forges where possible.
   form fields) were not clicked through: no input injection was available.
 - Auto-clone against a namespace with many repos (first scan clones everything missing, one by
   one, with no limit).
+
+## Follow-up: dashboard look and logo
+
+- The main window follows GitHub's dashboard: a top bar (menu button that hides the sidebar,
+  logo, page title, repository search, sync state and actions), a sidebar with the account
+  block (first connected login, number of forge accounts, machine), Home / Projects / Sync status
+  / Activity, the namespaces, "Top repositories" (ten most recently active) and the less used
+  screens, and Home with a greeting by local time, a create-a-repository box (namespace,
+  visibility), and bordered lists for Sync (worktrees that are not synced, from the daemon),
+  Pull requests and Issues (five each, "View all" expands).
+- Colours: a `Theme` global with GitHub's dark and light palettes; dark by default, switched from
+  the sidebar and remembered in `<state dir>/gui-theme`. The std widgets' palette follows it.
+  Line icons are drawn with `Path` (no icon font, no images).
+- The project list and the inbox feed the sidebar on every screen, so their answers are never
+  dropped as stale; the app loads them at start whatever the first view.
+- Logo: `assets/grove.svg`, a tree drawn as a git graph (trunk, two branches, three commits as
+  the canopy). The GUI uses the SVG; `grove.png` (64), `grove-128.png`, `grove-256.png` and the
+  SVG are installed in the hicolor theme by the `.deb`. Tray icons stay the per-state glyphs.
+- Checked under Xvfb at 2x against the scripted forge and a running daemon (dark and light Home,
+  repository Code and pull request views). Not checked on a real desktop session.
