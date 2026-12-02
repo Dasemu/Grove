@@ -190,7 +190,7 @@ mod tests {
         ));
         assert!(looks_gone(
             "git fetch -q --prune origin failed (Some(128)): error:\nerror: Cannot find \
-             repository: dasemu/x\nerror:\nfatal: Could not read from remote repository."
+             repository: alice/x\nerror:\nfatal: Could not read from remote repository."
         ));
         assert!(!looks_gone(
             "ssh: connect to host h port 22: Connection timed out"

@@ -129,7 +129,7 @@ mod tests {
 
     #[test]
     fn repo_names_must_be_plain() {
-        for ok in ["a", "my-repo", "x.y", "Synapse_2"] {
+        for ok in ["a", "my-repo", "x.y", "Widget_2"] {
             assert!(valid_repo_name(ok), "{ok}");
         }
         for bad in [
@@ -167,23 +167,23 @@ mod tests {
     #[test]
     fn canonical_urls_follow_the_provider() {
         let gitea = cfg(ProviderKind::Gitea, Some("https://git.example.es/"));
-        let want = Some("https://git.example.es/dasemu/x.git".to_string());
+        let want = Some("https://git.example.es/alice/x.git".to_string());
         assert_eq!(
-            canonical_https(&gitea, "ssh://gitea@git.example.es:2222/dasemu/x.git"),
+            canonical_https(&gitea, "ssh://gitea@git.example.es:2222/alice/x.git"),
             want
         );
         assert_eq!(
-            canonical_https(&gitea, "https://git.example.es/dasemu/x"),
+            canonical_https(&gitea, "https://git.example.es/alice/x"),
             want
         );
         assert_eq!(
-            canonical_https(&gitea, "https://evil.example/dasemu/x.git"),
+            canonical_https(&gitea, "https://evil.example/alice/x.git"),
             None
         );
         let gh = cfg(ProviderKind::Github, None);
         assert_eq!(
-            canonical_https(&gh, "git@github.com:Dasemu/Synapse.git").as_deref(),
-            Some("https://github.com/Dasemu/Synapse.git")
+            canonical_https(&gh, "git@github.com:Alice/Widget.git").as_deref(),
+            Some("https://github.com/Alice/Widget.git")
         );
         let ghe = cfg(ProviderKind::Github, Some("https://api.ghe.example.com"));
         assert_eq!(provider_host(&ghe), "ghe.example.com");

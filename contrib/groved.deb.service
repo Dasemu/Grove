@@ -1,6 +1,6 @@
 [Unit]
 Description=grove daemon (keeps git repos in sync across machines)
-Documentation=https://git.zenvairo.es/dasemu/Grove
+Documentation=https://github.com/Dasemu/Grove
 
 [Service]
 Type=simple

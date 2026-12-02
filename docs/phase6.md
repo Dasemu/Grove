@@ -5,14 +5,14 @@
 Two optional keys per group, both backward compatible. Nothing is hard-coded: each user decides per
 group which forge is primary, where it is mirrored and whether public repos route differently.
 Without these keys a group behaves as before (one route for every repo, owned by the token's user).
-Example (one person's setup, not a default):
+Example (an illustration, not a default):
 
 ```toml
 [[groups]]
-name = "Zenvairo"
+name = "work"
 primary = "gitea"                       # private repos (and all repos without [groups.public])
 mirror_to = []
-owners = { gitea = "Zenvairo" }         # account/org per provider; unset = authenticated user
+owners = { gitea = "acme" }           # account/org per provider; unset = authenticated user
 [groups.public]                         # public repos take this route instead
 primary = "github"
 mirror_to = ["gitea"]
@@ -61,7 +61,7 @@ is the broad-scope `tea`/`gh` token; use `grove login` with a narrower token to 
 - `grove-providers/tests/api.rs`: migrate request shape (owner, credentials only when private),
   GitHub `Unsupported`, tea/gh fallback with fake binaries on `PATH`, opt-out variable.
 - `grove` unit test: import filtering by owner (case-insensitive) and visibility.
-- Real machine: `grove doctor` found the tea (git.zenvairo.es) and gh (github.com) tokens.
+- Real machine: `grove doctor` found the tea (self-hosted Gitea) and gh (github.com) tokens.
 
 ## Not verified
 
@@ -161,7 +161,7 @@ could read them. New key, global default under `[sync]` and optional override pe
 snapshots = "private-only"      # default: "private-only" | "all" | "none"
 
 [[groups]]
-name = "Zenvairo"
+name = "work"
 primary = "gitea"
 snapshots = "all"               # optional per-group override
 ```

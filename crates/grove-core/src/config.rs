@@ -514,7 +514,7 @@ mod tests {
 [machine]
 name = "desktop"
 [root]
-path = "~/Hacking"
+path = "~/Workspace"
 [providers.gitea-main]
 kind = "gitea"
 url = "https://git.example.com"

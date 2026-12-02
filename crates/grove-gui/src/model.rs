@@ -584,7 +584,7 @@ mod tests {
             ["group", "add", "oss", "--primary", "gh"]
         );
         f.mirror = "gitea".into();
-        f.owner = "Zenvairo".into();
+        f.owner = "Acme".into();
         f.mirror_owner = "Org".into();
         f.snapshots = "none".into();
         f.replace = true;
@@ -599,7 +599,7 @@ mod tests {
                 "--mirror-to",
                 "gitea",
                 "--owner",
-                "gh=Zenvairo",
+                "gh=Acme",
                 "--owner",
                 "gitea=Org",
                 "--snapshots",

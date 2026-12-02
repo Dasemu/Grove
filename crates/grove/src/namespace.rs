@@ -251,15 +251,15 @@ mod tests {
         let mut c = cfg();
         let mut a = args("oss", "gitea");
         a.mirror_to = vec!["gh".into()];
-        a.owners = vec!["Zenvairo".into(), "gh=zenvairo-gh".into()];
+        a.owners = vec!["Acme".into(), "gh=acme-gh".into()];
         a.public_primary = Some("gh".into());
         a.public_mirror_to = vec!["gitea".into()];
         a.snapshots = Some(SnapshotPolicy::None);
         add_group(&mut c, a, false).unwrap();
         assert!(valid(&c));
         let g = &c.groups[1];
-        assert_eq!(g.owner("gitea"), Some("Zenvairo"));
-        assert_eq!(g.owner("gh"), Some("zenvairo-gh"));
+        assert_eq!(g.owner("gitea"), Some("Acme"));
+        assert_eq!(g.owner("gh"), Some("acme-gh"));
         assert_eq!(g.route(false).primary, "gh");
         assert_eq!(c.snapshot_policy("oss"), SnapshotPolicy::None);
         let lines = describe_groups(&c);
