@@ -138,6 +138,21 @@ pub struct Group {
     /// private repos only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public: Option<Route>,
+    /// Clone repos that appear on the forge by themselves (overrides `sync.auto_clone`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_clone: Option<bool>,
+    /// Repo names (any case) auto-clone never clones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_clone_exclude: Vec<String>,
+    /// Git URL of the repo new repos of this group start from (overrides `sync.template`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    /// Default branch of new repos (default: the template's, else `main`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+    /// Extra branches created with every new repo (e.g. `development`), from its first commit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branches: Vec<String>,
 }
 
 /// Whether the daemon pushes WIP snapshots (`refs/sync/<machine>/<branch>`) of a repo.
@@ -214,6 +229,22 @@ pub struct Sync {
     /// passes at once.
     #[serde(default = "default_workers")]
     pub workers: usize,
+    /// Clone repos that appear on a group's forge (created anywhere, the web UI included)
+    /// without being asked. A group can override it.
+    #[serde(default = "yes")]
+    pub auto_clone: bool,
+    /// Also auto-clone archived repos.
+    #[serde(default)]
+    pub auto_clone_archived: bool,
+    /// Also auto-clone forks.
+    #[serde(default)]
+    pub auto_clone_forks: bool,
+    /// Seconds between two looks at the forges for new repos (0 = only on `grove daemon scan`).
+    #[serde(default = "default_remote_scan")]
+    pub remote_scan_s: u64,
+    /// Git URL of the repo new repos start from, for groups without their own `template`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
 }
 
 impl Sync {
@@ -238,6 +269,11 @@ impl Default for Sync {
             prune_disposable: default_disposable(),
             prune_protected: Vec::new(),
             workers: default_workers(),
+            auto_clone: true,
+            auto_clone_archived: false,
+            auto_clone_forks: false,
+            remote_scan_s: default_remote_scan(),
+            template: None,
         }
     }
 }
@@ -250,6 +286,9 @@ pub struct ConfigRepo {
 
 fn yes() -> bool {
     true
+}
+fn default_remote_scan() -> u64 {
+    300
 }
 fn default_workers() -> usize {
     4

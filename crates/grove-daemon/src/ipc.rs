@@ -1,6 +1,6 @@
 //! Local IPC: a Unix socket speaking line-delimited JSON, protocol version 1.
 //!
-//! Request:  `{"v":1,"cmd":"status"|"ping"|"pause"|"resume"|"sync"|"log"|"subscribe", ...}`
+//! Request:  `{"v":1,"cmd":"status"|"ping"|"pause"|"resume"|"sync"|"log"|"reload"|"scan"|"subscribe", ...}`
 //! Response: `{"v":1,"ok":true,"data":...}` or `{"v":1,"ok":false,"error":"..."}`.
 //! After `subscribe` the server keeps the connection open and streams `{"v":1,"event":{...}}`.
 
@@ -211,6 +211,24 @@ fn handle(req: &Request, ctx: &Ctx) -> Value {
             ok(json!("queued"))
         }
         "log" => ok(json!(ctx.activity.recent(req.limit.unwrap_or(50)))),
+        "scan" => {
+            let _ = ctx.tx.send(Msg::ScanRemote);
+            ok(json!("queued"))
+        }
+        "reload" => {
+            let Some(path) = &ctx.config_path else {
+                return err("this daemon was started without a config path; restart it instead");
+            };
+            let cfg = match grove_core::config::Config::load(path) {
+                Ok(c) => c,
+                Err(e) => return err(&format!("config not reloaded: {e:#}")),
+            };
+            if cfg.machine.name != ctx.machine {
+                return err("the machine name changed; restart the daemon to apply it");
+            }
+            let _ = ctx.tx.send(Msg::Reload(Box::new(cfg)));
+            ok(json!("reloading"))
+        }
         other => err(&format!("unknown command {other:?}")),
     }
 }

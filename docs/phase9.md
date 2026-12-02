@@ -1,6 +1,9 @@
-# Phase 9 (plan): forge client
+# Phase 9: forge client
 
-Status: **proposed**, nothing implemented. Open questions are at the end and in `DECISIONS.md`.
+Status: **implemented** (M0 to M4). The plan below is kept as written; what was built, how it
+was checked and what is not verified are in [Results](#results) at the end. Decisions taken:
+Markdown via `pulldown-cmark` (approved), templates are applied by clone + fill (not the forges'
+own template generation), auto-clone is on by default, milestones were done in order M0 to M4.
 
 ## Goal
 
@@ -140,7 +143,7 @@ real forges where possible.
   actions and org listing. Whether the `gh`/`tea` fallback tokens have them.
 - Gitea's ETag support on the endpoints used.
 
-## Open questions
+## Open questions (answered)
 
 1. Markdown rendering: add `pulldown-cmark` (pure Rust, no transitive deps by default) and map
    it to Slint text styles, or show raw Markdown? New dependency, so it needs approval.
@@ -149,3 +152,120 @@ real forges where possible.
    are on the same forge (keeps the forge's "generated from" link, but no placeholders on GitHub)?
 3. Milestone order: M0 then M1 as proposed, or M4 (templates) earlier since it is mostly CLI?
 4. Auto-clone: shipped default off (opt-in per namespace) as proposed, or on?
+
+4. Answered: auto-clone is **on** by default (`sync.auto_clone = true`); a group can turn it off.
+
+## Results
+
+### M0: config reload, accounts
+
+- `groved` takes `{"cmd":"reload"}` over IPC: it re-reads the config file it was started with,
+  refuses a file that does not parse (the running config stays) and a changed machine name
+  (restart needed), lets running passes finish and restarts its loop with the new config.
+  `grove group|provider add|remove` (and so the GUI forms) call it after saving; `grove daemon
+  reload` does it by hand. This closes DECISIONS 10 (the comment-dropping TOML writer stays).
+- GUI **Accounts**: per provider the login behind the token, the token's source (grove keyring
+  or `GROVE_TOKEN_*`, `tea`, `gh`), the organisations it sees, connection errors, and a field to
+  store a new token (`grove login`).
+
+### M0.5: auto-clone
+
+- New keys: `sync.auto_clone` (default `true`), `sync.auto_clone_archived` / `auto_clone_forks`
+  (default `false`), `sync.remote_scan_s` (default 300; 0 = only on request); per group
+  `auto_clone` (override) and `auto_clone_exclude` (repo names, any case).
+- The daemon runs a scanner thread: 15 s after (re)start and then every `remote_scan_s` it lists
+  each group's repos the way `grove import` does (owner and visibility routing, mirrors resolved
+  to their source) and clones the missing ones into `<root>/<group>/<repo>`, registering them in
+  the config repo. Activity kinds: `auto_clone`, `auto_clone_failed`, `remote_scan_failed`,
+  `remote_scan`. Paused daemons do not scan on the timer. `grove daemon scan` and the GUI's
+  "Look for new repos" (Projects) scan now. A repo being cloned is neither reported as stalled
+  nor managed until the clone is done.
+- `grove forget <group>/<repo> [--keep-files]` checks that every worktree is synced (or only
+  behind), adds `group/repo` to `ignored` in the config repo's `repos.toml` (shared by all
+  machines; auto-clone skips it) and moves the repo to `<root>/<purged_dir>/<group>/` (never
+  deleted). `grove unforget` takes it off the list. Without a config repo the ignore list cannot
+  be shared and only a warning is printed.
+- The import code moved from the CLI to `grove_providers::workflow` (`scan_group`,
+  `clone_into_group`, `auto_clone_candidates`) so the daemon uses the same code as `grove import`.
+
+### M1 to M3: forge client screens
+
+- `grove_providers::forge::Client` (one type for GitHub and Gitea/Forgejo): account and orgs,
+  repos of an owner with activity time, branches, pull requests (list, detail, files, commits,
+  reviews), issues (pull requests left out), comments, commits and commit diffs, directory
+  listings and file contents, README, checks (check runs and commit statuses), workflow runs, jobs
+  and job logs, an inbox (GitHub `search/issues`, Gitea `repos/issues/search`: review requested,
+  assigned, opened by me, open in the namespaces' owners), and writes: comment, review
+  (approve / request changes / comment), merge (merge, squash, rebase), create pull request,
+  create issue, close/reopen, set default branch. Gitea diffs come from the `.diff` endpoints and
+  are split per file. The HTTP client gained PUT/PATCH/DELETE, text responses and an ETag cache
+  (`If-None-Match`; a 304 returns the cached body).
+- GUI sidebar: Home, Projects, one entry per namespace, Sync status (the former Repositories
+  view), Activity, New repository, Import, Accounts, Settings, About. Home is the start view.
+  - **Home**: "Needs attention" inbox and the ten most recently active repositories.
+  - **Projects**: every repo of every namespace (forge and disk), newest activity first, with a
+    text filter and a namespace filter; remote-only repos have Clone, repos only on disk are
+    flagged "local only".
+  - **Namespace**: its rules (route, owner, public route, template, auto-clone, snapshots), its
+    open pull requests and issues, its repos, and New repository (preselects the namespace).
+  - **Repository**: header (visibility, local path, Open, Clone, Open in browser) and tabs Code
+    (branch picker, tree, file view, rendered README), Commits (history, commit diff), Pull
+    requests (list with state filter, detail with conversation and reviews, files changed,
+    commits, checks; comment, approve, request changes, merge after a confirmation, close/reopen;
+    new pull request form), Issues (list, detail, comment, close/reopen, new issue), Actions
+    (runs, jobs, job log tail) and Local changes (worktree picker, changed files with check boxes,
+    commit, commit and push, push, new branch in its own worktree and pushed, open a pull request
+    from the branch).
+- Forge requests run on short-lived threads; answers that arrive after the screen changed are
+  dropped. Connections are cached per provider and dropped after a config change or login.
+- Markdown is rendered by `pulldown-cmark` into display lines wrapped at 100 columns (Slint's
+  wrapped text under-reports its height, `phase7.md`): headings, paragraphs, lists (nested,
+  ordered, task lists), quotes, code blocks, tables as text, rules; inline styling is flattened.
+  Diffs show 400 lines per file, files 3000 lines, job logs the last 300 KB.
+- Local commits use `git commit -- <paths>`, so only the checked files are committed and nothing
+  else staged is touched; untracked files are `git add`ed first. Pushes use the provider's
+  credentials (`workflow::connect`).
+
+### M4: templates
+
+- Group keys `template` (git URL), `default_branch`, `branches` (extra branches); global
+  `sync.template`. `grove group add` takes `--template`, `--default-branch`, `--branch`,
+  `--auto-clone on|off`, `--exclude`; the GUI namespace form has the same fields.
+- `grove new` (and the GUI) fetches the template (shallow clone, with the provider's credentials
+  when its host is a configured provider) before anything is created on the forge, drops its
+  history, fills `{{name}}`, `{{namespace}}`, `{{owner}}`, `{{default_branch}}`, `{{year}}`,
+  `{{date}}` in text files, makes the result the first commit (throwaway index, nothing of the
+  user's touched), creates the extra branches at the same commit with their own worktrees, pushes
+  the default branch first and sets it as the forge's default. `--template URL` and
+  `--no-template` override the configured one.
+- `contrib/template-example/`: README, LICENSE (MIT, placeholders), `.gitignore`,
+  `.editorconfig`, `.env.example`, a CI workflow, and `TEMPLATE.md` explaining how to use it.
+
+### Checks
+
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`: pass.
+- New tests: `grove-providers/tests/forge.rs` (request shapes and mapping against a scripted
+  server: GitHub and Gitea merge/review shapes, Gitea `.diff` split, ETag revalidation, issues
+  without pull requests, inbox dedup, base64 contents), unit tests for base64 and unified diffs,
+  Markdown rendering, RFC 3339 times, `git status --porcelain=v2` parsing, template layout
+  (files, default and extra branches), placeholders, auto-clone filtering, and a daemon test that
+  reloads a new group into a running daemon and refuses a broken file.
+- `managed_repo_removed_after_start_disappears_without_crash` failed about one run in four
+  (also before this phase): a pass that raced with the deletion logged git errors about the
+  vanished worktree. A failed pass now looks again 300 ms later and drops its errors when the
+  repo is gone. Six full runs of the daemon suite passed afterwards.
+- GUI under Xvfb against a scripted GitHub-like server: Home (inbox, recent repos), repository
+  Code (tree, rendered README), Commits, Pull requests list and detail (body, comment, review
+  badge, merge panel) rendered as intended. Two bugs found and fixed that way (branch list
+  dropped by a stale-answer check; Accounts empty when it is the first view).
+
+### Not verified
+
+- Nothing of this phase was run against the real Gitea or github.com: inbox queries, reviews,
+  merges, Actions on Gitea 1.25 (`/actions/runs`, jobs, logs), ETag behaviour on Gitea, the
+  token scopes these calls need, auto-clone on the real forges, templates fetched from a real
+  forge, `set_default_branch` on Gitea.
+- GUI forms that write (comment, review, merge, new PR/issue, commit, push, new branch, namespace
+  form fields) were not clicked through: no input injection was available.
+- Auto-clone against a namespace with many repos (first scan clones everything missing, one by
+  one, with no limit).

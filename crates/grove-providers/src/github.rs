@@ -36,6 +36,8 @@ fn repo(v: &Value) -> RemoteRepo {
             .as_str()
             .filter(|u| !u.is_empty())
             .map(str::to_string),
+        archived: v["archived"].as_bool().unwrap_or(false),
+        fork: v["fork"].as_bool().unwrap_or(false),
     }
 }
 

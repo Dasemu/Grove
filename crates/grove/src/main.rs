@@ -18,7 +18,7 @@ mod secrets;
 #[cfg(test)]
 #[path = "../../../test-support/tmp.rs"]
 mod test_tmp;
-mod workflow;
+use grove_providers::workflow;
 
 #[derive(Parser)]
 #[command(name = "grove", about = "Keep git workspaces in sync across machines")]
@@ -112,6 +112,12 @@ enum Cmd {
         name: String,
         #[arg(long)]
         public: bool,
+        /// Start from this template (git URL) instead of the namespace's
+        #[arg(long, value_name = "URL", conflicts_with = "no_template")]
+        template: Option<String>,
+        /// Start with an empty commit even if the namespace has a template
+        #[arg(long)]
+        no_template: bool,
         /// Open the new worktree afterwards (with LAUNCHER, or the default one)
         #[arg(long, value_name = "LAUNCHER", num_args = 0..=1, default_missing_value = "")]
         open: Option<String>,
@@ -143,6 +149,20 @@ enum Cmd {
     },
     /// List (or, with names, clone) remote repos that are not on this machine
     Import { group: String, names: Vec<String> },
+    /// Stop having a repo on this machine and keep auto-clone from bringing it back (on every
+    /// machine, through the config repo). Refuses while it holds local work.
+    Forget {
+        /// `group/repo`
+        target: String,
+        /// Only add it to the ignore list; leave the files where they are
+        #[arg(long)]
+        keep_files: bool,
+    },
+    /// Let auto-clone clone a forgotten repo again
+    Unforget {
+        /// `group/repo`
+        target: String,
+    },
     /// Create the config repo and register every repo already on disk
     ConfigRepoInit,
     /// Fresh machine: clone every repo listed in the config repo
@@ -160,6 +180,8 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+// Parsed once per run: the size of the `add` variant does not matter.
+#[allow(clippy::large_enum_variant)]
 enum GroupCmd {
     /// List the namespaces
     List,
@@ -188,6 +210,21 @@ enum GroupCmd {
         /// Do not create worktrees for new remote branches automatically
         #[arg(long)]
         no_materialize: bool,
+        /// Clone repos that appear on the forge by themselves: on or off (default: `sync.auto_clone`)
+        #[arg(long, value_name = "on|off")]
+        auto_clone: Option<String>,
+        /// Repo name auto-clone leaves alone (repeatable)
+        #[arg(long = "exclude", value_name = "REPO")]
+        exclude: Vec<String>,
+        /// Git URL of the template new repos start from
+        #[arg(long, value_name = "URL")]
+        template: Option<String>,
+        /// Default branch of new repos
+        #[arg(long, value_name = "BRANCH")]
+        default_branch: Option<String>,
+        /// Extra branch created with every new repo (repeatable), e.g. development
+        #[arg(long = "branch", value_name = "BRANCH")]
+        branches: Vec<String>,
         /// Replace an existing namespace of that name
         #[arg(long)]
         replace: bool,
@@ -246,6 +283,10 @@ enum DaemonCmd {
         #[arg(long, default_value_t = 30)]
         limit: usize,
     },
+    /// Re-read config.toml (done automatically after `grove group|provider` edits)
+    Reload,
+    /// Look for repos created on the forges and clone the missing ones now
+    Scan,
 }
 
 fn load_config(arg: &Option<PathBuf>) -> Result<Config> {
@@ -333,6 +374,14 @@ fn daemon(action: &DaemonCmd) -> Result<()> {
             ask(json!({"v": 1, "cmd": "sync", "repo": repo}))?;
             println!("queued");
         }
+        DaemonCmd::Reload => {
+            ask(json!({"v": 1, "cmd": "reload"}))?;
+            println!("reloading");
+        }
+        DaemonCmd::Scan => {
+            ask(json!({"v": 1, "cmd": "scan"}))?;
+            println!("remote scan queued");
+        }
         DaemonCmd::Log { limit } => {
             let d = ask(json!({"v": 1, "cmd": "log", "limit": limit}))?;
             for e in d.as_array().into_iter().flatten() {
@@ -404,10 +453,88 @@ fn save_edited(cfg: &Config, path: &Path) -> Result<()> {
         path.display(),
         bak.display()
     );
-    if grove_daemon::ipc::default_socket_path().exists() {
-        println!("restart the daemon to apply it: systemctl --user restart groved");
-    }
+    notify_daemon();
     Ok(())
+}
+
+/// `group/repo` of a configured group, both plain names.
+fn split_target(cfg: &Config, target: &str) -> Result<(String, String)> {
+    let (g, r) = target
+        .split_once('/')
+        .context("expected GROUP/REPO, e.g. work/api")?;
+    if !grove_core::config::is_plain_name(g) || !grove_core::config::is_plain_name(r) {
+        bail!("{target:?}: group and repo must be plain names");
+    }
+    if !cfg.groups.iter().any(|x| x.name == g) {
+        bail!("no namespace {g:?} in the config");
+    }
+    Ok((g.to_string(), r.to_string()))
+}
+
+/// `grove forget`: checks every worktree is synced (no edits, nothing unpushed), adds the repo to
+/// the shared ignore list, then moves it to `<root>/<purged_dir>/<group>/` (never deleted).
+fn forget(cfg: &Config, target: &str, keep_files: bool) -> Result<()> {
+    let (g, r) = split_target(cfg, target)?;
+    let dir = cfg.root_path().join(&g).join(&r);
+    if !keep_files && dir.exists() {
+        if cfg.sync.purged_dir.is_empty() {
+            bail!(
+                "sync.purged_dir is empty, so there is nowhere to move {}; use --keep-files",
+                dir.display()
+            );
+        }
+        let wts = worktrees(&dir.join(".bare"))
+            .with_context(|| format!("{} is not a bare-layout repo", dir.display()))?;
+        for w in &wts {
+            match state(&w.path) {
+                State::Synced | State::Behind => {}
+                st => bail!(
+                    "{} is {st:?}: commit and push (or discard) its work first; nothing was changed",
+                    w.path.display()
+                ),
+            }
+        }
+    }
+    if workflow::ignore_repo(cfg, &g, &r)? {
+        println!("{g}/{r} is on the ignore list: auto-clone leaves it alone on every machine");
+    } else {
+        println!(
+            "warning: no config repo, so only this machine forgets {g}/{r} (set sync.auto_clone or auto_clone_exclude to keep it away)"
+        );
+    }
+    if keep_files || !dir.exists() {
+        return Ok(());
+    }
+    let dest =
+        grove_daemon::purge::destination(&cfg.root_path(), &cfg.sync.purged_dir, &dir, &stamp())
+            .context("cannot work out where to move the repo")?;
+    if let Some(p) = dest.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    grove_daemon::purge::move_repo(&dir, &dest).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    println!(
+        "moved {} to {} (delete it when you no longer need it)",
+        dir.display(),
+        dest.display()
+    );
+    Ok(())
+}
+
+/// Asks a running daemon to re-read the config; says how to apply it by hand when that fails.
+fn notify_daemon() {
+    let socket = grove_daemon::ipc::default_socket_path();
+    if !socket.exists() {
+        return;
+    }
+    let req = serde_json::json!({"v": 1, "cmd": "reload"});
+    match grove_daemon::ipc::request(&socket, &req) {
+        Ok(r) if r["ok"] == true => println!("daemon reloaded the configuration"),
+        Ok(r) => println!(
+            "daemon did not reload ({}); restart it: systemctl --user restart groved",
+            r["error"].as_str().unwrap_or("unknown error")
+        ),
+        Err(_) => println!("restart the daemon to apply it: systemctl --user restart groved"),
+    }
 }
 
 fn group_cmd(arg: &Option<PathBuf>, action: &GroupCmd) -> Result<()> {
@@ -429,12 +556,23 @@ fn group_cmd(arg: &Option<PathBuf>, action: &GroupCmd) -> Result<()> {
             public_mirror_to,
             snapshots,
             no_materialize,
+            auto_clone,
+            exclude,
+            template,
+            default_branch,
+            branches,
             replace,
         } => {
             let snapshots = snapshots
                 .as_deref()
                 .map(namespace::parse_snapshots)
                 .transpose()?;
+            let auto_clone = match auto_clone.as_deref() {
+                None => None,
+                Some("on" | "true" | "yes") => Some(true),
+                Some("off" | "false" | "no") => Some(false),
+                Some(o) => bail!("--auto-clone takes on or off, not {o:?}"),
+            };
             namespace::add_group(
                 &mut cfg,
                 namespace::GroupArgs {
@@ -446,6 +584,11 @@ fn group_cmd(arg: &Option<PathBuf>, action: &GroupCmd) -> Result<()> {
                     public_mirror_to: public_mirror_to.clone(),
                     snapshots,
                     no_materialize: *no_materialize,
+                    auto_clone,
+                    exclude: exclude.clone(),
+                    template: template.clone(),
+                    default_branch: default_branch.clone(),
+                    branches: branches.clone(),
                 },
                 *replace,
             )?;
@@ -685,10 +828,17 @@ fn main() -> Result<()> {
             group,
             name,
             public,
+            template,
+            no_template,
             open,
         } => {
             let cfg = load_config(&cli.config)?;
-            let wt = workflow::new_repo(&cfg, group, name, !public)?;
+            let choice = match (template, no_template) {
+                (Some(u), _) => workflow::TemplateChoice::Url(u.clone()),
+                (None, true) => workflow::TemplateChoice::None,
+                (None, false) => workflow::TemplateChoice::Configured,
+            };
+            let wt = workflow::new_repo_with(&cfg, group, name, !public, &choice)?;
             println!("ready: {}", wt.display());
             if let Some(with) = open {
                 let with = (!with.is_empty()).then_some(with.as_str());
@@ -715,6 +865,19 @@ fn main() -> Result<()> {
         Cmd::Group { action } => group_cmd(&cli.config, action),
         Cmd::Provider { action } => provider_cmd(&cli.config, action),
         Cmd::Import { group, names } => workflow::import(&load_config(&cli.config)?, group, names),
+        Cmd::Forget { target, keep_files } => {
+            forget(&load_config(&cli.config)?, target, *keep_files)
+        }
+        Cmd::Unforget { target } => {
+            let cfg = load_config(&cli.config)?;
+            let (g, r) = split_target(&cfg, target)?;
+            if workflow::unignore_repo(&cfg, &g, &r)? {
+                println!("{g}/{r} may be auto-cloned again");
+            } else {
+                println!("{g}/{r} was not on the ignore list (or there is no config repo)");
+            }
+            Ok(())
+        }
         Cmd::ConfigRepoInit => {
             let n = workflow::config_repo_init(&load_config(&cli.config)?)?;
             println!("config repo up to date ({n} repos registered)");

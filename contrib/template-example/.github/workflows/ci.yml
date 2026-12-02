@@ -1,0 +1,15 @@
+# Runs on GitHub Actions and on Gitea/Forgejo Actions (both read .github/workflows).
+# Replace the check step with the project's real build and tests.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check
+        run: echo "add the build and test commands here"

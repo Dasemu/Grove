@@ -38,6 +38,8 @@ fn repo(v: &Value) -> RemoteRepo {
             .unwrap_or(false)
             .then(|| s("original_url"))
             .filter(|u| !u.is_empty()),
+        archived: v["archived"].as_bool().unwrap_or(false),
+        fork: v["fork"].as_bool().unwrap_or(false),
     }
 }
 
