@@ -1,0 +1,63 @@
+name: release
+# Publishes a GitHub release with a Linux x86_64 tarball each time the `version` workflow
+# finishes on main (it bumps VERSION). Run it by hand from the Actions tab to release the current VERSION.
+on:
+  workflow_run:
+    workflows: [version]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Read version
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$(tr -d '[:space:]' < VERSION)
+          echo "v=$v" >> "$GITHUB_OUTPUT"
+          if gh release view "v$v" >/dev/null 2>&1; then
+            echo "Release v$v already exists, nothing to do"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: System libraries
+        if: steps.ver.outputs.skip != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libdbus-1-dev libfontconfig1-dev \
+            libxkbcommon-dev libwayland-dev
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.ver.outputs.skip != 'true'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.ver.outputs.skip != 'true'
+      - name: Build
+        if: steps.ver.outputs.skip != 'true'
+        run: cargo build --release --locked -p grove -p grove-daemon -p grove-gui
+      - name: Package
+        if: steps.ver.outputs.skip != 'true'
+        run: |
+          v=${{ steps.ver.outputs.v }}
+          d=dist/grove
+          mkdir -p "$d/packaging"
+          install -m755 target/release/grove target/release/groved target/release/grove-gui "$d/"
+          install -m644 contrib/grove.desktop contrib/groved.service assets/grove.png "$d/packaging/"
+          install -m644 LICENSE "$d/"
+          tar -C "$d" -czf "grove-v$v-linux-x86_64.tar.gz" .
+      - name: Publish release
+        if: steps.ver.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=${{ steps.ver.outputs.v }}
+          gh release create "v$v" "grove-v$v-linux-x86_64.tar.gz" \
+            --target "$(git rev-parse HEAD)" --title "v$v" --generate-notes
