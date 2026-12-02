@@ -7,6 +7,7 @@ Rust workspace: `grove-core`, `grove` (CLI), `grove-daemon` (`groved`), `grove-p
 `grove-gui` (native Slint desktop app with a ksni tray, `docs/phase7.md`). Phases 0-7 are implemented; the real two-PC run passed (`docs/two-pc-run.md`).
 Worktrees merged through a PR on the forge are pruned by the daemon (`docs/prune-merged.md`).
 Namespaces/providers are edited with `grove group|provider` and worktrees opened in editors with `grove open` (`docs/phase8.md`).
+Phase 9 (`docs/phase9.md`): the GUI is a forge client (home inbox, projects, namespaces, repo tabs for code, commits, PRs, issues, actions, local commits) over `grove_providers::forge`; the daemon reloads its config over IPC and auto-clones new remote repos; `grove new` applies per-namespace templates.
 Do not start new work before the previous results are written to `docs/`.
 
 ## Commands
@@ -14,24 +15,24 @@ Do not start new work before the previous results are written to `docs/`.
 - Throwaway Forgejo (dev only, Podman): `spikes/forgejo-up.sh`, then `spikes/phase0.sh`
 - Rust: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
 - Daemon: `cargo run -p grove-daemon --bin groved -- --config PATH`; client `grove daemon status`
-- GUI: `cargo run -p grove-gui` (`--hidden` starts in the tray; needs a Wayland/X11 session and a StatusNotifier host)
+- GUI: `cargo run -p grove-gui` (`--hidden` starts in the tray; needs a Wayland/X11 session and a StatusNotifier host; `--view ns:NAME` or `--view 'frepo:PROVIDER|OWNER|REPO|GROUP#pulls/12'` open forge screens)
 - Package: `cargo build --release --workspace && cargo deb -p grove --no-build`
 - Throwaway e2e on a local Forgejo: `spikes/phase4-e2e.sh`
 
 ## Architecture
-See `docs/` (`phase0-spike.md` ... `phase7.md`, `phase8.md`, `two-pc-run.md`, `prune-merged.md`, `DECISIONS.md`). Git is the storage layer; shell out to
+See `docs/` (`phase0-spike.md` ... `phase7.md`, `phase8.md`, `phase9.md`, `two-pc-run.md`, `prune-merged.md`, `DECISIONS.md`). Git is the storage layer; shell out to
 system `git`; snapshots use a temp `GIT_INDEX_FILE` + `commit-tree`, never touching the
 user's branch or index.
 
 ## Conventions
-- Dependencies: serde+toml, clap+anyhow, notify+serde_json, ureq, keyring, age, slint (GUI, `winit` + software renderer) and ksni (tray), approved. Ask before adding more.
+- Dependencies: serde+toml, clap+anyhow, notify+serde_json, ureq, keyring, age, slint (GUI, `winit` + software renderer), ksni (tray) and pulldown-cmark (GUI Markdown), approved. Ask before adding more.
 - Everything in the repo is English. Open questions go to `docs/DECISIONS.md`.
 - Never destroy local work; divergence is surfaced, never auto-merged.
 - The daemon manages only bare-layout repos at `root/<group>/<repo>` and pushes WIP snapshots only to private repos by default (`sync.snapshots`, per-group override); see `docs/phase6.md`.
 
 ## Workflow quirks
 - Remote: public GitHub `Dasemu/Grove` over SSH, CLI `gh`; PRs target `development` there.
-  `git.zenvairo.es/dasemu/Grove` is a read-only pull mirror of it (never push to it).
+  A self-hosted Gitea keeps a read-only pull mirror of it (never push to the mirror).
 - In zsh, aliases like `g`/`gg` shadow shell functions; use unusual function names in scripts.
 - Throwaway repos created on the real Gitea for tests must be deleted afterwards.
 

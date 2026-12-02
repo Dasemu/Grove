@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/grove.svg" width="128" alt="Grove logo"></p>
+
 # Grove
 
 Keeps your git repos in sync across machines without manual commit/push/pull, including

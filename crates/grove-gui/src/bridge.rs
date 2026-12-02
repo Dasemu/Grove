@@ -21,6 +21,8 @@ const ALLOWED: &[&str] = &[
     "group",
     "provider",
     "open",
+    "forget",
+    "unforget",
 ];
 
 pub struct Bridge {
@@ -169,7 +171,7 @@ fn flag_spec(sub: &str) -> (&'static [&'static str], &'static [&'static str]) {
                 "--url",
             ],
         ),
-        "new" => (&["--public"], &["--open"]),
+        "new" => (&["--public", "--no-template"], &["--open"]),
         "open" => (&[], &["--with"]),
         "group" => (
             &["--replace", "--no-materialize"],
@@ -180,8 +182,14 @@ fn flag_spec(sub: &str) -> (&'static [&'static str], &'static [&'static str]) {
                 "--public-primary",
                 "--public-mirror-to",
                 "--snapshots",
+                "--auto-clone",
+                "--exclude",
+                "--template",
+                "--default-branch",
+                "--branch",
             ],
         ),
+        "forget" => (&["--keep-files"], &[]),
         "provider" => (&["--replace"], &["--kind", "--url", "--protocol"]),
         "resolve" => (&["--take-remote", "--keep-local"], &["--save-as"]),
         _ => (&[], &[]),

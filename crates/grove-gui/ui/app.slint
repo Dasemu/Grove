@@ -1,4 +1,8 @@
 import { AboutSlint, Button, CheckBox, ComboBox, LineEdit, Palette, ScrollView } from "std-widgets.slint";
+import { Out, Tone, Theme, Card, Badge, H1, Muted, Term, NavItem, Icon } from "common.slint";
+import { Hub, HomeView, ProjectsView, NamespaceView, RepoView, AccountsView, Avatar } from "forge.slint";
+export { Out, Hub, Theme }
+export { SyncRow, MdLine, RepoCard, InboxRow, ItemRow, CommitRow, DiffLine, FileView, EntryRow, RunRow, JobRow, Post, CheckRow, AccountRow, NsInfo, ChangeRow } from "forge.slint";
 
 export struct Wt {
     branch: string,
@@ -57,130 +61,21 @@ export struct Launch {
     label: string,
 }
 
-export struct Out {
-    text: string,
-    ok: bool,
-}
-
-// Pill / badge colour by state key.
-global Tone {
-    pure public function of(key: string) -> color {
-        if key == "synced" || key == "ok" {
-            return #2e9e5b;
-        }
-        if key == "diverged" || key == "error" || key == "bad" {
-            return #d9483b;
-        }
-        if key == "paused" || key == "offline" || key == "muted" {
-            return #8a8f98;
-        }
-        return #d98e1f;
-    }
-}
-
-component Card inherits Rectangle {
-    background: Palette.control-background;
-    border-radius: 8px;
-    border-width: 1px;
-    border-color: Palette.border;
-    VerticalLayout {
-        padding: 14px;
-        spacing: 8px;
-        alignment: start;
-        @children
-    }
-}
-
-component Badge inherits Rectangle {
-    in property <string> text;
-    in property <string> key;
-    background: Tone.of(key).with-alpha(0.18);
-    border-radius: 10px;
-    height: 20px;
-    width: label.preferred-width + 16px;
-    label := Text {
-        text: root.text;
-        color: Tone.of(root.key);
-        font-size: 11px;
-        font-weight: 700;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-}
-
-component H1 inherits VerticalLayout {
-    in property <string> title;
-    in property <string> sub;
-    spacing: 2px;
-    alignment: start;
-    Text {
-        text: root.title;
-        font-size: 22px;
-        font-weight: 700;
-    }
-
-    Text {
-        text: root.sub;
-        color: Palette.foreground.with-alpha(0.65);
-        wrap: word-wrap;
-    }
-}
-
-component Muted inherits Text {
-    color: Palette.foreground.with-alpha(0.65);
-    wrap: word-wrap;
-}
-
-component Term inherits Rectangle {
-    in property <Out> out;
-    visible: out.text != "";
-    height: out.text == "" ? 0px : label.preferred-height + 20px;
-    background: out.ok ? Palette.control-background : #d9483b.with-alpha(0.14);
-    border-radius: 6px;
-    border-width: 1px;
-    border-color: out.ok ? Palette.border : #d9483b;
-    label := Text {
-        x: 10px;
-        y: 10px;
-        width: parent.width - 20px;
-        text: root.out.text;
-        font-family: "monospace";
-        font-size: 12px;
-        wrap: word-wrap;
-    }
-}
-
-component NavItem inherits Rectangle {
-    in property <string> text;
-    in property <bool> active;
-    callback clicked;
-    height: 34px;
-    border-radius: 6px;
-    background: active ? Palette.accent-background.with-alpha(0.22) : ta.has-hover ? Palette.foreground.with-alpha(0.08) : transparent;
-    Text {
-        x: 12px;
-        text: root.text;
-        vertical-alignment: center;
-        font-weight: root.active ? 700 : 400;
-    }
-
-    ta := TouchArea {
-        clicked => {
-            root.clicked();
-        }
-    }
-}
 
 export component MainWindow inherits Window {
     title: "Grove";
-    icon: @image-url("../../../assets/grove.png");
+    icon: @image-url("../../../assets/grove.svg");
     min-width: 760px;
     min-height: 520px;
     preferred-width: 980px;
     preferred-height: 700px;
 
     // ---- state pushed from Rust ----
-    in-out property <string> view: "repos";
+    in-out property <string> view: "home";
+    // Group name preselected in the New repository form.
+    in-out property <string> new-group-value;
+    // Namespace names for the sidebar.
+    in property <[string]> ns-names;
     in property <bool> loading: true;
     in property <bool> offline: false;
     in property <bool> paused: false;
@@ -236,7 +131,7 @@ export component MainWindow inherits Window {
     callback open-in(string, string);
     callback add-provider(string, string, string, string, bool);
     callback remove-provider(string);
-    callback add-group(string, string, string, string, string, string, bool);
+    callback add-group(string, string, string, string, string, string, bool, string, string, string, string);
     callback remove-group(string);
     callback scan-import(string, bool);
     callback import-selected(string);
@@ -254,6 +149,49 @@ export component MainWindow inherits Window {
     callback view-changed(string);
     callback branch-edited(string, string);
     callback set-autostart(bool);
+    callback prefill-new(string);
+    callback toggle-theme();
+    in-out property <bool> nav-open: true;
+
+    // Switches Grove's colours and the std widgets' palette together.
+    public function set-dark(d: bool) {
+        Theme.dark = d;
+        Palette.color-scheme = d ? ColorScheme.dark : ColorScheme.light;
+    }
+
+    pure function page-title() -> string {
+        if root.view == "home" {
+            return "Dashboard";
+        }
+        if root.view == "projects" {
+            return "Projects";
+        }
+        if root.view == "ns" {
+            return Hub.ns.name;
+        }
+        if root.view == "frepo" {
+            return Hub.repo.owner + " / " + Hub.repo.name;
+        }
+        if root.view == "repos" || root.view == "repo" {
+            return "Sync status";
+        }
+        if root.view == "activity" {
+            return "Activity";
+        }
+        if root.view == "new" {
+            return "New repository";
+        }
+        if root.view == "import" {
+            return "Import";
+        }
+        if root.view == "accounts" {
+            return "Accounts";
+        }
+        if root.view == "settings" {
+            return "Settings";
+        }
+        return "About";
+    }
 
     function go(v: string) {
         root.view = v;
@@ -261,80 +199,350 @@ export component MainWindow inherits Window {
         root.view-changed(v);
     }
 
-    background: Palette.background;
+    background: Theme.bg;
 
     HorizontalLayout {
-        // ---- sidebar ----
-        Rectangle {
-            width: 200px;
-            background: Palette.control-background;
+        // ---- sidebar (in the style of GitHub's dashboard) ----
+        if root.nav-open: Rectangle {
+            width: 300px;
+            background: Theme.canvas;
+            Rectangle {
+                x: parent.width - 1px;
+                width: 1px;
+                background: Theme.border;
+            }
+
             VerticalLayout {
-                padding: 12px;
-                spacing: 4px;
-                Text {
-                    text: "Grove";
-                    font-size: 20px;
-                    font-weight: 800;
-                    color: #2e9e5b;
-                }
-
                 Rectangle {
-                    height: 10px;
-                }
+                    height: 56px;
+                    Rectangle {
+                        y: parent.height - 1px;
+                        height: 1px;
+                        background: Theme.border;
+                    }
 
-                NavItem {
-                    text: "Repositories";
-                    active: root.view == "repos";
-                    clicked => {
-                        root.go("repos");
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 12px;
+                        spacing: 12px;
+                        Rectangle {
+                            y: (parent.height - self.height) / 2;
+                            width: 32px;
+                            height: 32px;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            background: mta.has-hover ? Theme.hover : transparent;
+                            Icon {
+                                kind: "menu";
+                                tint: Theme.fg;
+                            }
+
+                            mta := TouchArea {
+                                clicked => {
+                                    root.nav-open = false;
+                                }
+                            }
+                        }
+
+                        Image {
+                            y: (parent.height - self.height) / 2;
+                            source: @image-url("../../../assets/grove.svg");
+                            width: 28px;
+                            height: 28px;
+                        }
+
+                        Text {
+                            text: root.page-title();
+                            font-size: 15px;
+                            font-weight: 600;
+                            color: Theme.fg;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
                     }
                 }
 
-                NavItem {
-                    text: "Activity";
-                    active: root.view == "activity";
-                    clicked => {
-                        root.go("activity");
+                ScrollView {
+                    VerticalLayout {
+                        padding: 16px;
+                        padding-top: 14px;
+                        spacing: 2px;
+                        alignment: start;
+
+                        // account
+                        Rectangle {
+                            height: 56px;
+                            border-radius: 6px;
+                            background: ata.has-hover ? Theme.hover : transparent;
+                            ata := TouchArea {
+                                clicked => {
+                                    root.go("accounts");
+                                }
+                            }
+
+                            HorizontalLayout {
+                                padding: 8px;
+                                spacing: 10px;
+                                Avatar {
+                                    y: (parent.height - self.height) / 2;
+                                    initial: Hub.account-initial;
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    Text {
+                                        text: Hub.account-name;
+                                        font-weight: 600;
+                                        color: Theme.fg;
+                                        overflow: elide;
+                                    }
+
+                                    Text {
+                                        text: Hub.account-sub;
+                                        font-size: 12px;
+                                        color: Theme.muted;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                Icon {
+                                    y: (parent.height - self.height) / 2;
+                                    kind: "swap";
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            height: 10px;
+                        }
+
+                        NavItem {
+                            text: "Home";
+                            icon: "home";
+                            active: root.view == "home";
+                            clicked => {
+                                root.go("home");
+                            }
+                        }
+
+                        NavItem {
+                            text: "Projects";
+                            icon: "repo";
+                            active: root.view == "projects" || root.view == "frepo";
+                            clicked => {
+                                root.go("projects");
+                            }
+                        }
+
+                        NavItem {
+                            text: "Sync status";
+                            icon: "sync";
+                            active: root.view == "repos" || root.view == "repo";
+                            clicked => {
+                                root.go("repos");
+                            }
+                        }
+
+                        NavItem {
+                            text: "Activity";
+                            icon: "activity";
+                            active: root.view == "activity";
+                            clicked => {
+                                root.go("activity");
+                            }
+                        }
+
+                        Rectangle {
+                            height: 17px;
+                            Rectangle {
+                                y: 8px;
+                                height: 1px;
+                                background: Theme.border;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            height: 28px;
+                            Text {
+                                text: "Namespaces";
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: Theme.muted;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+
+                            Rectangle {
+                                width: 24px;
+                                border-radius: 4px;
+                                background: nsa.has-hover ? Theme.hover : transparent;
+                                Icon {
+                                    kind: "plus";
+                                }
+
+                                nsa := TouchArea {
+                                    clicked => {
+                                        root.go("settings");
+                                    }
+                                }
+                            }
+                        }
+
+                        for g in root.ns-names: NavItem {
+                            text: g;
+                            icon: "folder";
+                            small: true;
+                            active: root.view == "ns" && Hub.ns.name == g;
+                            clicked => {
+                                Hub.open-ns(g);
+                            }
+                        }
+
+                        Rectangle {
+                            height: 17px;
+                            Rectangle {
+                                y: 8px;
+                                height: 1px;
+                                background: Theme.border;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            height: 28px;
+                            Text {
+                                text: "Top repositories";
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: Theme.muted;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+
+                            Rectangle {
+                                width: 24px;
+                                border-radius: 4px;
+                                background: tsa.has-hover ? Theme.hover : transparent;
+                                Icon {
+                                    kind: "search";
+                                }
+
+                                tsa := TouchArea {
+                                    clicked => {
+                                        root.go("projects");
+                                    }
+                                }
+                            }
+                        }
+
+                        for r in Hub.recent: NavItem {
+                            text: r.group + " / " + r.name;
+                            icon: "repo";
+                            small: true;
+                            active: root.view == "frepo" && Hub.repo.key == r.key;
+                            clicked => {
+                                Hub.open-repo(r.key);
+                            }
+                        }
+
+                        if Hub.recent.length > 0: HorizontalLayout {
+                            padding-left: 12px;
+                            height: 26px;
+                            Text {
+                                text: "Show more";
+                                font-size: 12px;
+                                color: Theme.muted;
+                                vertical-alignment: center;
+                                TouchArea {
+                                    clicked => {
+                                        root.go("projects");
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            height: 17px;
+                            Rectangle {
+                                y: 8px;
+                                height: 1px;
+                                background: Theme.border;
+                            }
+                        }
+
+                        NavItem {
+                            text: "New repository";
+                            icon: "plus";
+                            small: true;
+                            active: root.view == "new";
+                            clicked => {
+                                root.go("new");
+                            }
+                        }
+
+                        NavItem {
+                            text: "Import";
+                            icon: "import";
+                            small: true;
+                            active: root.view == "import";
+                            clicked => {
+                                root.go("import");
+                            }
+                        }
+
+                        NavItem {
+                            text: "Accounts";
+                            icon: "person";
+                            small: true;
+                            active: root.view == "accounts";
+                            clicked => {
+                                root.go("accounts");
+                            }
+                        }
+
+                        NavItem {
+                            text: "Settings";
+                            icon: "gear";
+                            small: true;
+                            active: root.view == "settings";
+                            clicked => {
+                                root.go("settings");
+                            }
+                        }
+
+                        NavItem {
+                            text: "About";
+                            icon: "info";
+                            small: true;
+                            active: root.view == "about";
+                            clicked => {
+                                root.go("about");
+                            }
+                        }
+
+                        NavItem {
+                            text: Theme.dark ? "Light theme" : "Dark theme";
+                            icon: "moon";
+                            small: true;
+                            clicked => {
+                                root.toggle-theme();
+                            }
+                        }
+
+                        Rectangle {
+                            height: 10px;
+                        }
+
+                        Text {
+                            text: root.machine == "" ? "" : "Machine " + root.machine;
+                            font-size: 11px;
+                            color: Theme.muted;
+                            x: 12px;
+                        }
                     }
-                }
-
-                NavItem {
-                    text: "New repository";
-                    active: root.view == "new";
-                    clicked => {
-                        root.go("new");
-                    }
-                }
-
-                NavItem {
-                    text: "Import";
-                    active: root.view == "import";
-                    clicked => {
-                        root.go("import");
-                    }
-                }
-
-                NavItem {
-                    text: "Settings";
-                    active: root.view == "settings";
-                    clicked => {
-                        root.go("settings");
-                    }
-                }
-
-                NavItem {
-                    text: "About";
-                    active: root.view == "about";
-                    clicked => {
-                        root.go("about");
-                    }
-                }
-
-                Rectangle { }
-
-                Muted {
-                    text: root.machine == "" ? "" : "Machine " + root.machine;
-                    font-size: 11px;
                 }
             }
         }
@@ -343,24 +551,74 @@ export component MainWindow inherits Window {
         VerticalLayout {
             // top bar
             Rectangle {
-                height: 52px;
-                HorizontalLayout {
-                    padding-left: 20px;
-                    padding-right: 20px;
-                    spacing: 8px;
-                    alignment: end;
-                    Badge {
-                        y: (parent.height - self.height) / 2;
-                        text: root.pill-text;
-                        key: root.pill-key;
-                    }
+                height: 56px;
+                background: Theme.canvas;
+                Rectangle {
+                    y: parent.height - 1px;
+                    height: 1px;
+                    background: Theme.border;
+                }
 
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    padding-top: 10px;
+                    padding-bottom: 10px;
+                    spacing: 10px;
+                    if !root.nav-open: Rectangle {
+                        width: 36px;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        background: tma.has-hover ? Theme.hover : transparent;
+                        Icon {
+                            kind: "menu";
+                            tint: Theme.fg;
+                        }
+
+                        tma := TouchArea {
+                            clicked => {
+                                root.nav-open = true;
+                            }
+                        }
+                    }
+                    if !root.nav-open: Image {
+                        source: @image-url("../../../assets/grove.svg");
+                        width: 28px;
+                        height: 28px;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    if !root.nav-open: Text {
+                        text: root.page-title();
+                        font-size: 15px;
+                        font-weight: 600;
+                        color: Theme.fg;
+                        vertical-alignment: center;
+                    }
                     Rectangle {
                         horizontal-stretch: 1;
                     }
 
+                    search := LineEdit {
+                        width: 300px;
+                        placeholder-text: "Type to search repositories";
+                        accepted(t) => {
+                            Hub.projects-filter = t;
+                            root.go("projects");
+                            Hub.refresh-projects(false);
+                            self.text = "";
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        Badge {
+                            text: root.pill-text;
+                            key: root.pill-key;
+                        }
+                    }
+
                     Button {
-                        y: (parent.height - self.height) / 2;
                         text: root.paused ? "Resume sync" : "Pause sync";
                         enabled: !root.offline;
                         clicked => {
@@ -369,7 +627,6 @@ export component MainWindow inherits Window {
                     }
 
                     Button {
-                        y: (parent.height - self.height) / 2;
                         text: "Sync now";
                         primary: true;
                         enabled: !root.offline && !root.paused;
@@ -387,12 +644,42 @@ export component MainWindow inherits Window {
                     spacing: 12px;
                     alignment: start;
 
+                    // ---------- forge client (Phase 9) ----------
+                    if root.view == "home": HomeView {
+                        namespaces: root.ns-names;
+                        create(ns, name, public) => {
+                            root.create-repo(ns, name, public, "");
+                        }
+                        goto(v) => {
+                            root.go(v);
+                        }
+                        open-sync(p) => {
+                            root.open-repo(p);
+                        }
+                    }
+                    if root.view == "projects": ProjectsView { }
+                    if root.view == "ns": NamespaceView {
+                        new-repo(g) => {
+                            root.prefill-new(g);
+                            root.go("new");
+                        }
+                    }
+                    if root.view == "frepo": RepoView { }
+                    if root.view == "accounts": AccountsView {
+                        login(id, tok) => {
+                            root.login(id, tok);
+                        }
+                        goto-settings => {
+                            root.go("settings");
+                        }
+                    }
+
                     // ---------- repositories ----------
                     if root.view == "repos": VerticalLayout {
                         spacing: 12px;
                         alignment: start;
                         H1 {
-                            title: "Repositories";
+                            title: "Sync status";
                             sub: "Everything grove keeps in sync on this machine.";
                         }
 
@@ -856,6 +1143,7 @@ export component MainWindow inherits Window {
 
                                 new-group := ComboBox {
                                     model: root.groups;
+                                    current-value <=> root.new-group-value;
                                 }
 
                                 Muted {
@@ -1242,6 +1530,54 @@ export component MainWindow inherits Window {
 
                             HorizontalLayout {
                                 spacing: 8px;
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    horizontal-stretch: 2;
+                                    Muted {
+                                        text: "Template (git URL, empty: none or the global one)";
+                                    }
+
+                                    grp-template := LineEdit {
+                                        placeholder-text: "https://forge/owner/template.git";
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    Muted {
+                                        text: "Default branch";
+                                    }
+
+                                    grp-branch := LineEdit {
+                                        placeholder-text: "main";
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    Muted {
+                                        text: "Extra branches";
+                                    }
+
+                                    grp-branches := LineEdit {
+                                        placeholder-text: "development";
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    Muted {
+                                        text: "Auto-clone";
+                                    }
+
+                                    grp-auto := ComboBox {
+                                        model: ["default", "on", "off"];
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
                                 alignment: start;
                                 grp-replace := CheckBox {
                                     text: "Replace an existing namespace with this name";
@@ -1252,13 +1588,13 @@ export component MainWindow inherits Window {
                                     primary: true;
                                     enabled: !root.busy && grp-name.text != "";
                                     clicked => {
-                                        root.add-group(grp-name.text, grp-primary.current-value, grp-mirror.current-index > 0 ? grp-mirror.current-value : "", grp-owner.text, grp-mirror.current-index > 0 ? grp-mowner.text : "", grp-snap.current-value, grp-replace.checked);
+                                        root.add-group(grp-name.text, grp-primary.current-value, grp-mirror.current-index > 0 ? grp-mirror.current-value : "", grp-owner.text, grp-mirror.current-index > 0 ? grp-mowner.text : "", grp-snap.current-value, grp-replace.checked, grp-template.text, grp-branch.text, grp-branches.text, grp-auto.current-value);
                                     }
                                 }
                             }
 
                             Muted {
-                                text: "Public repos can take a different route (`grove group add --public-primary`); that is CLI only. The daemon picks up changes after `systemctl --user restart groved`.";
+                                text: "Public repos can take a different route (`grove group add --public-primary`); that is CLI only. With replace, empty template and branch fields keep the current values. The daemon reloads the configuration by itself.";
                                 font-size: 11px;
                             }
                         }

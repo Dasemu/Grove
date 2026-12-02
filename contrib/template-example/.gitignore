@@ -1,0 +1,18 @@
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Secrets (sync them with `grove secrets`, never with git)
+.env
+.env.*
+!.env.example
+
+# Build output and dependencies
+target/
+node_modules/
+dist/
+build/
+.venv/
+__pycache__/

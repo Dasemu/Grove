@@ -65,7 +65,7 @@ they may only contain letters, digits, `-` and `_`.
 ## Validation on the real Gitea (2026-11-16)
 
 Two simulated machines (`pca` as a plain clone, `pcb` migrated with `grove add`) against a
-throwaway private repo on git.zenvairo.es (Gitea 1.25.4, HTTPS), deleted afterwards. All via the
+throwaway private repo on a real self-hosted Gitea 1.25.4 (HTTPS), deleted afterwards. All via the
 `grove` binary:
 
 | Scenario | Result |

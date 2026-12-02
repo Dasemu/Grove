@@ -2098,7 +2098,9 @@ dependencies = [
  "anyhow",
  "grove-core",
  "grove-daemon",
+ "grove-providers",
  "ksni",
+ "pulldown-cmark",
  "serde_json",
  "slint",
  "slint-build",
@@ -2109,10 +2111,12 @@ dependencies = [
 name = "grove-providers"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "grove-core",
  "keyring",
  "serde",
  "serde_json",
+ "toml 1.2.1+spec-1.1.0",
  "ureq",
 ]
 

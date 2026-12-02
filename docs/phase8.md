@@ -16,7 +16,7 @@ organisation (`owners`), with a snapshot policy and an optional public route.
 grove provider add gitea --kind gitea --url https://git.example.com --protocol ssh
 grove provider add gh --kind github
 grove login gh                       # token on stdin (or picked up from `gh`/`tea`)
-grove group add work --primary gitea --mirror-to gh --owner Zenvairo --owner gh=zenvairo-gh
+grove group add work --primary gitea --mirror-to gh --owner acme --owner gh=acme-gh
 grove group add oss --primary gh --snapshots none
 grove group add work --primary gh --replace      # change an existing one
 grove group list ; grove provider list
@@ -30,8 +30,8 @@ grove provider remove gh             # refused while a namespace or the config r
 - Every edit is checked by the config parser before anything is written. The previous file is kept
   as `config.toml.bak`. The TOML writer drops comments and writes every `[sync]` default out
   explicitly (as `grove init` already did).
-- The daemon reads the config only at start. When its socket exists the CLI reminds you to run
-  `systemctl --user restart groved`. Hot reload is open (DECISIONS 10).
+- Since Phase 9 the CLI asks a running daemon to reload the config after every edit
+  (`grove daemon reload`); before, it needed `systemctl --user restart groved`.
 
 GUI (Settings): "Add or change a provider" (id, kind, URL, git over https/ssh, replace),
 "Add or change a namespace" (name, snapshots, primary and owner, mirror and owner on the mirror,
@@ -110,5 +110,5 @@ only for a directory inside the workspace root, passed in canonical form, and on
 
 - Repo templates for `grove new` (README, .gitignore, CLAUDE.md…); the initial commit is still
   empty.
-- Daemon hot reload of the config (DECISIONS 10).
+- Daemon hot reload of the config (DECISIONS 10): done in Phase 9.
 - Editing a namespace's public route from the GUI.

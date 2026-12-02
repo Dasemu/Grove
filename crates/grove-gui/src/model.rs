@@ -357,6 +357,13 @@ pub struct GroupForm {
     /// "default" leaves the global policy in force.
     pub snapshots: String,
     pub replace: bool,
+    /// Empty: none (or keep, with replace).
+    pub template: String,
+    pub default_branch: String,
+    /// Comma or space separated.
+    pub branches: String,
+    /// "default", "on" or "off".
+    pub auto_clone: String,
 }
 
 /// `grove group add ...` for the namespace form.
@@ -386,6 +393,26 @@ pub fn group_add_args(f: &GroupForm) -> Vec<String> {
     }
     if !f.snapshots.is_empty() && f.snapshots != "default" {
         a.extend(["--snapshots".into(), f.snapshots.clone()]);
+    }
+    if !f.template.trim().is_empty() {
+        a.extend(["--template".into(), f.template.trim().to_string()]);
+    }
+    if !f.default_branch.trim().is_empty() {
+        a.extend([
+            "--default-branch".into(),
+            f.default_branch.trim().to_string(),
+        ]);
+    }
+    for b in f
+        .branches
+        .split([',', ' '])
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+    {
+        a.extend(["--branch".into(), b.to_string()]);
+    }
+    if f.auto_clone == "on" || f.auto_clone == "off" {
+        a.extend(["--auto-clone".into(), f.auto_clone.clone()]);
     }
     if f.replace {
         a.push("--replace".into());
@@ -578,13 +605,17 @@ mod tests {
             mirror_owner: "ignored without a mirror".into(),
             snapshots: "default".into(),
             replace: false,
+            template: String::new(),
+            default_branch: String::new(),
+            branches: String::new(),
+            auto_clone: "default".into(),
         };
         assert_eq!(
             group_add_args(&f),
             ["group", "add", "oss", "--primary", "gh"]
         );
         f.mirror = "gitea".into();
-        f.owner = "Zenvairo".into();
+        f.owner = "Acme".into();
         f.mirror_owner = "Org".into();
         f.snapshots = "none".into();
         f.replace = true;
@@ -599,7 +630,7 @@ mod tests {
                 "--mirror-to",
                 "gitea",
                 "--owner",
-                "gh=Zenvairo",
+                "gh=Acme",
                 "--owner",
                 "gitea=Org",
                 "--snapshots",

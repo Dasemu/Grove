@@ -96,7 +96,7 @@ Hidden CPU against a busy daemon (8 repos, 5 s fetch interval, ~4 events/s): abo
 - `Provider::list_owner_repos(owner, login)` lists only the owner's repos: Gitea `/orgs/{org}/repos`
   or `/user/repos` (filtered by owner) for the login; GitHub `/orgs/{org}/repos?type=all` or
   `/user/repos?affiliation=owner`. A 404 on the org endpoint falls back to `/users/{owner}/repos`.
-  The two sides of a split group are scanned in parallel threads. `grove import Darío` on the
+  The two sides of a split group are scanned in parallel threads. `grove import <namespace>` on the
   owner's real forges: 3.5 s -> 1.3 s.
 - The GUI scan runs on its own thread (not the status worker), is cached per group for the session,
   and has a Rescan button. Switching groups shows the cached list; an import drops the cache.

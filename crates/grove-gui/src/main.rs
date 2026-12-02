@@ -6,12 +6,15 @@
 
 mod autostart;
 mod bridge;
+mod hub;
 mod instance;
 mod log;
+mod md;
 mod model;
 #[cfg(test)]
 #[path = "../../../test-support/tmp.rs"]
 mod test_tmp;
+mod theme;
 mod tray;
 
 use anyhow::{Context, Result};
@@ -167,6 +170,17 @@ thread_local! {
         last_launchers: Vec::new(),
         last_providers: Vec::new(),
     });
+}
+
+thread_local! {
+    /// An action waiting for the confirmation dialog (set together with `confirm-text`).
+    static CONFIRM: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Runs `f` once the user accepts the confirmation dialog (the caller sets its text).
+fn ask_confirm(f: Box<dyn FnOnce()>) {
+    ST.with(|st| st.borrow_mut().pending = None);
+    CONFIRM.with(|c| *c.borrow_mut() = Some(f));
 }
 
 fn s(v: &Value, k: &str) -> String {
@@ -387,6 +401,25 @@ fn render(ui: &MainWindow) {
                 r
             })
             .collect();
+        // Home's "Sync" list: every worktree that is not simply synced.
+        let sync_rows: Vec<SyncRow> = repos
+            .iter()
+            .flat_map(|r| {
+                r.wts
+                    .iter()
+                    .filter(|w| w.state != "synced")
+                    .map(|w| SyncRow {
+                        repo: r.name.clone(),
+                        path: r.path.clone(),
+                        branch: w.branch.clone(),
+                        state: w.state.clone(),
+                        label: w.label.clone(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        ui.global::<Hub>()
+            .set_sync_rows(ModelRc::from(Rc::new(VecModel::from(sync_rows))));
         ui.set_repos(ModelRc::from(Rc::new(VecModel::from(repos))));
 
         // The activity log is only built while its view is open.
@@ -428,6 +461,14 @@ fn render(ui: &MainWindow) {
             // Re-setting a combo model would reset its selection: only on change.
             if groups != st.last_groups {
                 ui.set_groups(str_model(&groups));
+                let names: Vec<String> = groups
+                    .iter()
+                    .map(|g| model::group_name(g).to_string())
+                    .collect();
+                hub::set_namespaces(ui, &names);
+                if !st.last_groups.is_empty() {
+                    hub::invalidate();
+                }
                 st.last_groups = groups;
             }
             if providers != st.last_providers {
@@ -569,6 +610,7 @@ fn run_cli(
 /// A config-editing command from Settings: output below the forms, a toast either way.
 fn run_settings_cli(ctx: &Ctx, ui: &MainWindow, args: Vec<String>, done_msg: &'static str) {
     run_cli(ctx, ui, None, args, String::new(), move |ui, ok, text| {
+        hub::invalidate();
         let first = text.lines().next().unwrap_or("").to_string();
         toast(ui, if ok { done_msg } else { &first }, !ok);
         ui.set_settings_out(out(ok, text));
@@ -743,7 +785,23 @@ fn wire(ui: &MainWindow, ctx: &Ctx) {
 
     ui.on_view_changed({
         let c = ctx.clone();
-        move |_| c.core.wake()
+        move |v| {
+            c.core.wake();
+            hub::on_view(&c, &v);
+        }
+    });
+    ui.on_prefill_new({
+        let w = ui.as_weak();
+        move |g| {
+            let Some(ui) = w.upgrade() else { return };
+            if let Some(label) = ui
+                .get_groups()
+                .iter()
+                .find(|l| model::group_name(l) == g.as_str())
+            {
+                ui.set_new_group_value(label);
+            }
+        }
     });
     ui.on_open_repo({
         let w = ui.as_weak();
@@ -970,6 +1028,7 @@ fn wire(ui: &MainWindow, ctx: &Ctx) {
         let w = ui.as_weak();
         move || {
             ST.with(|st| st.borrow_mut().pending = None);
+            CONFIRM.with(|c| c.borrow_mut().take());
             if let Some(ui) = w.upgrade() {
                 ui.set_confirm_text("".into());
             }
@@ -980,6 +1039,10 @@ fn wire(ui: &MainWindow, ctx: &Ctx) {
         move || {
             let Some(ui) = c.weak.upgrade() else { return };
             ui.set_confirm_text("".into());
+            if let Some(f) = CONFIRM.with(|x| x.borrow_mut().take()) {
+                f();
+                return;
+            }
             let Some(args) = ST.with(|st| st.borrow_mut().pending.take()) else {
                 return;
             };
@@ -1068,7 +1131,17 @@ fn wire(ui: &MainWindow, ctx: &Ctx) {
     });
     ui.on_add_group({
         let c = ctx.clone();
-        move |name, primary, mirror, owner, mirror_owner, snapshots, replace| {
+        move |name,
+              primary,
+              mirror,
+              owner,
+              mirror_owner,
+              snapshots,
+              replace,
+              template,
+              default_branch,
+              branches,
+              auto_clone| {
             let Some(ui) = c.weak.upgrade() else { return };
             let primary = first_or(primary.as_str(), &ui.get_providers());
             let args = model::group_add_args(&model::GroupForm {
@@ -1079,6 +1152,10 @@ fn wire(ui: &MainWindow, ctx: &Ctx) {
                 mirror_owner: mirror_owner.to_string(),
                 snapshots: snapshots.to_string(),
                 replace,
+                template: template.to_string(),
+                default_branch: default_branch.to_string(),
+                branches: branches.to_string(),
+                auto_clone: auto_clone.to_string(),
             });
             run_settings_cli(&c, &ui, args, "Namespace saved");
         }
@@ -1105,6 +1182,8 @@ fn wire(ui: &MainWindow, ctx: &Ctx) {
                 vec!["login".into(), provider],
                 format!("{token}\n"),
                 |ui, ok, text| {
+                    hub::invalidate();
+                    toast(ui, text.lines().last().unwrap_or(""), !ok);
                     ui.set_settings_out(out(ok, text));
                 },
             );
@@ -1473,6 +1552,18 @@ fn run() -> Result<()> {
         weak: ui.as_weak(),
     };
     wire(&ui, &ctx);
+    hub::wire(&ui, &ctx, core.bridge.config.clone());
+    ui.invoke_set_dark(theme::load_dark());
+    ui.on_toggle_theme({
+        let w = ui.as_weak();
+        move || {
+            if let Some(ui) = w.upgrade() {
+                let dark = !ui.global::<Theme>().get_dark();
+                ui.invoke_set_dark(dark);
+                theme::save_dark(dark);
+            }
+        }
+    });
     if let Some(v) = arg("--view") {
         // Start on a given view (`repo:<path>` for a repository); handy for screenshots.
         match v.split_once(':') {
@@ -1482,6 +1573,26 @@ fn run() -> Result<()> {
             }
             _ => ui.set_view(v.into()),
         }
+    }
+    // The first view's forge data (the home inbox by default) loads in the background.
+    // `--view ns:<name>` and `--view frepo:<provider|owner|repo|group>[#tab]` open those screens.
+    match arg("--view").as_deref().and_then(|v| v.split_once(':')) {
+        Some(("ns", n)) => hub::open_ns(&ctx, n),
+        Some(("frepo", k)) => {
+            let (k, tab) = k.split_once('#').unwrap_or((k, "code"));
+            match tab.split_once('/') {
+                Some((t, n)) => {
+                    hub::open_repo(&ctx, k, t);
+                    hub::open_item(&ctx, t, n.parse().unwrap_or(0));
+                }
+                None => hub::open_repo(&ctx, k, tab),
+            }
+        }
+        _ => hub::on_view(&ctx, &ui.get_view()),
+    }
+    // The sidebar (account, top repositories) needs the project list whatever the first view.
+    if ui.get_view() != "home" {
+        hub::on_view(&ctx, "home");
     }
 
     // Tray actions arrive on the tray's thread.
