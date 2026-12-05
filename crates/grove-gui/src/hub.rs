@@ -18,8 +18,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{
-    AccountRow, ChangeRow, CheckRow, CommitRow, DiffLine, EntryRow, FileView, GraphPath, GraphRow,
-    Hub, InboxRow, ItemRow, JobRow, MdLine, NsInfo, Out, Post, RepoCard, RunRow,
+    AccountRow, ChangeRow, CheckRow, CommitRow, DiffLine, EntryRow, FileView, GraphLabel,
+    GraphPath, GraphRow, Hub, InboxRow, ItemRow, JobRow, MdLine, NsInfo, Out, Post, RepoCard,
+    RunRow,
 };
 
 /// Lines shown per file in a diff, and of a file or a job log.
@@ -127,9 +128,8 @@ struct HubState {
     changes: Vec<(String, String, bool)>,
     wts: Vec<(String, PathBuf)>,
     busy: u32,
-    /// The repository's commit graph, and how many of its rows are shown.
+    /// The repository's commit graph (one row per commit).
     graph: Vec<GraphRow>,
-    graph_shown: usize,
     /// The Commits tab lists the graph's commits (a commit was opened from the graph).
     commits_from_graph: bool,
 }
@@ -983,7 +983,8 @@ pub fn open_repo(ctx: &Ctx, key: &str, tab: &str) {
         })
     });
     hub.set_graph(model(vec![]));
-    hub.set_graph_more(false);
+    hub.set_graph_labels(model(vec![]));
+    hub.set_graph_sel(0);
     HS.with(|h| {
         let mut h = h.borrow_mut();
         h.graph.clear();
@@ -997,9 +998,6 @@ pub fn open_repo(ctx: &Ctx, key: &str, tab: &str) {
 
 // ---------- commit graph ----------
 
-/// Rows of the commit graph shown at first and added by each "Show more".
-const GRAPH_PAGE: usize = 50;
-
 fn graph_rows(g: graph::Graph) -> Vec<GraphRow> {
     g.nodes
         .into_iter()
@@ -1011,7 +1009,7 @@ fn graph_rows(g: graph::Graph) -> Vec<GraphRow> {
             author: n.author.into(),
             date: ago(&n.date).into(),
             refs: model(n.refs.into_iter().map(SharedString::from).collect()),
-            x: graph::lane_x(r.lane),
+            y: graph::lane_y(r.lane),
             color: r.color as i32,
             merge: r.merge,
             paths: model(
@@ -1025,17 +1023,6 @@ fn graph_rows(g: graph::Graph) -> Vec<GraphRow> {
             ),
         })
         .collect()
-}
-
-fn show_graph(ui: &MainWindow) {
-    let hub = ui.global::<Hub>();
-    let (rows, more) = HS.with(|h| {
-        let h = h.borrow();
-        let n = h.graph_shown.min(h.graph.len());
-        (h.graph[..n].to_vec(), n < h.graph.len())
-    });
-    hub.set_graph(model(rows));
-    hub.set_graph_more(more);
 }
 
 /// Reads the commit graph of every branch: from the local clone when there is one, else from
@@ -1069,17 +1056,29 @@ fn load_graph(ctx: &Ctx) {
             Ok((v, src)) => {
                 let n = v.len();
                 let g = graph::layout(v);
+                let (labels, band) = graph::place_labels(&g);
                 let hub = ui.global::<Hub>();
-                hub.set_graph_width(g.width);
+                hub.set_graph_height(g.height);
+                hub.set_graph_band(band as i32);
+                hub.set_graph_labels(model(
+                    labels
+                        .into_iter()
+                        .map(|l| GraphLabel {
+                            text: l.text.into(),
+                            col: l.col as i32,
+                            row: l.row as i32,
+                            y: graph::lane_y(g.rows[l.col].lane),
+                            color: l.color as i32,
+                        })
+                        .collect(),
+                ));
                 hub.set_graph_note(
                     format!("{n} commit{} · {src}", if n == 1 { "" } else { "s" }).into(),
                 );
-                HS.with(|h| {
-                    let mut h = h.borrow_mut();
-                    h.graph = graph_rows(g);
-                    h.graph_shown = GRAPH_PAGE;
-                });
-                show_graph(ui);
+                let rows = graph_rows(g);
+                hub.set_graph_sel(0);
+                hub.set_graph(model(rows.clone()));
+                HS.with(|h| h.borrow_mut().graph = rows);
             }
             // The graph is an extra: an error leaves it out, the tab's own error is enough.
             Err(e) => log::line(&format!("commit graph: {e:#}")),
@@ -2364,13 +2363,6 @@ pub fn wire(ui: &MainWindow, ctx: &Ctx, config_path: Option<PathBuf>) {
     });
     let c = ctx.clone();
     hub.on_open_graph_commit(move |s| open_graph_commit(&c, &s));
-    let c = ctx.clone();
-    hub.on_graph_show_more(move || {
-        if let Some(ui) = c.weak.upgrade() {
-            HS.with(|h| h.borrow_mut().graph_shown += GRAPH_PAGE * 2);
-            show_graph(&ui);
-        }
-    });
     let c = ctx.clone();
     hub.on_pr_filter(move |_| load_pulls(&c));
     let c = ctx.clone();

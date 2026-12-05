@@ -8,7 +8,7 @@ Rust workspace: `grove-core`, `grove` (CLI), `grove-daemon` (`groved`), `grove-p
 Worktrees merged through a PR on the forge are pruned by the daemon (`docs/prune-merged.md`).
 Namespaces/providers are edited with `grove group|provider` and worktrees opened in editors with `grove open` (`docs/phase8.md`).
 Phase 9 (`docs/phase9.md`): the GUI is a forge client (home inbox, projects, namespaces, repo tabs for code, commits, PRs, issues, actions, local commits) over `grove_providers::forge`; the daemon reloads its config over IPC and auto-clones new remote repos; `grove new` applies per-namespace templates.
-The repository page shows a commit graph of all branches (`docs/commit-graph.md`).
+The repository page shows a horizontal commit graph of all branches (`docs/commit-graph.md`).
 Do not start new work before the previous results are written to `docs/`.
 
 ## Commands

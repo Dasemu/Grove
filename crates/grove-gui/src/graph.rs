@@ -3,18 +3,21 @@
 //! Commits come from the local bare clone (`git log --branches --remotes`) when the repository is
 //! on this machine, otherwise from the forge (the recent commits of each branch). [`layout`]
 //! assigns every commit a lane and turns the lines between commits into SVG path commands per
-//! row, which the UI draws with one `Path` per colour.
+//! column, which the UI draws with one `Path` per colour. The graph is horizontal: one column
+//! per commit, newest on the left, one lane per row; branch labels sit in a band above the lanes.
 
 use grove_core::git::Git;
 use grove_providers::forge;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-/// Row height and lane spacing of the drawing, in logical pixels.
-pub const ROW_H: f32 = 28.0;
-pub const LANE_W: f32 = 14.0;
+/// Column width (one commit) and lane spacing of the drawing, in logical pixels.
+pub const COL_W: f32 = 26.0;
+pub const LANE_H: f32 = 16.0;
 const PAD: f32 = 10.0;
-/// Lanes drawn at most; commits further right are drawn on the last lane.
+/// Rows of the label band; labels that do not fit are left out (the info line shows them).
+const LABEL_ROWS: usize = 3;
+/// Lanes drawn at most; commits further down are drawn on the last lane.
 const MAX_LANES: usize = 16;
 /// Commits read for the graph.
 pub const LIMIT: usize = 400;
@@ -32,13 +35,14 @@ pub struct Node {
     pub refs: Vec<String>,
 }
 
-/// One drawn row: the commit's lane and colour, and the lines crossing the row grouped by colour.
+/// One drawn column: the commit's lane and colour, and the lines crossing the column grouped by
+/// colour.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Row {
     pub lane: usize,
     pub color: usize,
     pub merge: bool,
-    /// `(colour, SVG path commands)`, coordinates in pixels inside the row.
+    /// `(colour, SVG path commands)`, coordinates in pixels inside the column.
     pub paths: Vec<(usize, String)>,
 }
 
@@ -46,22 +50,64 @@ pub struct Row {
 pub struct Graph {
     pub nodes: Vec<Node>,
     pub rows: Vec<Row>,
-    /// Width of the drawing in pixels.
-    pub width: f32,
+    /// Height of the lanes in pixels (the label band not included).
+    pub height: f32,
 }
 
-pub fn lane_x(i: usize) -> f32 {
-    PAD + i.min(MAX_LANES - 1) as f32 * LANE_W
+/// Vertical position of lane `i` inside the lanes area.
+pub fn lane_y(i: usize) -> f32 {
+    PAD + i.min(MAX_LANES - 1) as f32 * LANE_H
 }
 
-/// A line from `(x1, y1)` to `(x2, y2)`: straight when vertical, an S-curve otherwise.
-fn seg(x1: f32, y1: f32, x2: f32, y2: f32) -> String {
-    if (x1 - x2).abs() < 0.1 {
+/// A line from lane position `y1` at column offset `x1` to `y2` at `x2`: straight within one
+/// lane, an S-curve between lanes.
+fn seg(y1: f32, x1: f32, y2: f32, x2: f32) -> String {
+    if (y1 - y2).abs() < 0.1 {
         format!("M {x1} {y1} L {x2} {y2} ")
     } else {
-        let ym = (y1 + y2) / 2.0;
-        format!("M {x1} {y1} C {x1} {ym} {x2} {ym} {x2} {y2} ")
+        let xm = (x1 + x2) / 2.0;
+        format!("M {x1} {y1} C {xm} {y1} {xm} {y2} {x2} {y2} ")
     }
+}
+
+/// A branch or tag label in the band above the lanes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Label {
+    pub text: String,
+    /// Column of the commit, band row, lane colour.
+    pub col: usize,
+    pub row: usize,
+    pub color: usize,
+}
+
+/// Approximate width of a label pill (11 px text).
+fn label_w(text: &str) -> f32 {
+    text.chars().count() as f32 * 6.6 + 14.0
+}
+
+/// Places every label just right of its commit, on the first band row where it does not overlap
+/// the previous label. Returns the labels and the rows used.
+pub fn place_labels(g: &Graph) -> (Vec<Label>, usize) {
+    let mut ends = [f32::MIN; LABEL_ROWS];
+    let mut out = Vec::new();
+    let mut used = 0;
+    for (col, (n, r)) in g.nodes.iter().zip(&g.rows).enumerate() {
+        let x = col as f32 * COL_W + COL_W / 2.0 - 6.0;
+        for t in &n.refs {
+            let Some(row) = (0..LABEL_ROWS).find(|&k| ends[k] + 4.0 <= x) else {
+                continue;
+            };
+            ends[row] = x + label_w(t);
+            used = used.max(row + 1);
+            out.push(Label {
+                text: t.clone(),
+                col,
+                row,
+                color: r.color,
+            });
+        }
+    }
+    (out, used)
 }
 
 #[derive(Clone)]
@@ -91,7 +137,7 @@ pub fn layout(nodes: Vec<Node>) -> Graph {
         next_color += 1;
         c
     };
-    let mid = ROW_H / 2.0;
+    let mid = COL_W / 2.0;
     let mut rows = Vec::with_capacity(nodes.len());
     let mut widest = 1usize;
     for n in &nodes {
@@ -111,9 +157,9 @@ pub fn layout(nodes: Vec<Node>) -> Graph {
         for (i, l) in lanes.iter().enumerate() {
             let Some(l) = l else { continue };
             if l.sha == n.sha {
-                add(l.color, seg(lane_x(i), 0.0, lane_x(lane), mid));
+                add(l.color, seg(lane_y(i), 0.0, lane_y(lane), mid));
             } else {
-                add(l.color, seg(lane_x(i), 0.0, lane_x(i), ROW_H));
+                add(l.color, seg(lane_y(i), 0.0, lane_y(i), COL_W));
             }
         }
         for &i in &hits {
@@ -123,7 +169,7 @@ pub fn layout(nodes: Vec<Node>) -> Graph {
         let parents: Vec<&String> = n.parents.iter().collect();
         for (k, p) in parents.iter().enumerate() {
             if !known.contains(p.as_str()) {
-                add(color, seg(lane_x(lane), mid, lane_x(lane), ROW_H - 4.0));
+                add(color, seg(lane_y(lane), mid, lane_y(lane), COL_W - 4.0));
                 continue;
             }
             // A merged parent another lane already leads to: join that lane. The first parent
@@ -134,7 +180,7 @@ pub fn layout(nodes: Vec<Node>) -> Graph {
                     (0..lanes.len()).find(|&i| lanes[i].as_ref().is_some_and(|l| &l.sha == *p));
                 if let Some(i) = waiting {
                     let c = lanes[i].as_ref().unwrap().color;
-                    add(c, seg(lane_x(lane), mid, lane_x(i), ROW_H));
+                    add(c, seg(lane_y(lane), mid, lane_y(i), COL_W));
                     continue;
                 }
             }
@@ -150,7 +196,7 @@ pub fn layout(nodes: Vec<Node>) -> Graph {
                 sha: (*p).clone(),
                 color: c,
             });
-            add(c, seg(lane_x(lane), mid, lane_x(slot), ROW_H));
+            add(c, seg(lane_y(lane), mid, lane_y(slot), COL_W));
         }
         while matches!(lanes.last(), Some(None)) {
             lanes.pop();
@@ -166,7 +212,7 @@ pub fn layout(nodes: Vec<Node>) -> Graph {
     Graph {
         nodes,
         rows,
-        width: lane_x(widest.min(MAX_LANES) - 1) + PAD,
+        height: lane_y(widest.min(MAX_LANES) - 1) + PAD,
     }
 }
 
@@ -325,7 +371,7 @@ mod tests {
     fn linear_history_stays_on_one_lane() {
         let g = layout(vec![n("c", &["b"]), n("b", &["a"]), n("a", &[])]);
         assert!(g.rows.iter().all(|r| r.lane == 0 && r.color == 0));
-        assert_eq!(g.width, 2.0 * PAD);
+        assert_eq!(g.height, 2.0 * PAD);
     }
 
     #[test]
@@ -342,7 +388,7 @@ mod tests {
         assert!(g.rows[0].merge);
         assert_ne!(g.rows[1].color, g.rows[0].color);
         // f's lane joins a's lane on the row of b (passes through) and ends at a.
-        assert_eq!(g.width, lane_x(1) + PAD);
+        assert_eq!(g.height, lane_y(1) + PAD);
         // a ends both lanes: two incoming lines.
         assert_eq!(g.rows[3].paths.len(), 2);
     }
@@ -354,8 +400,21 @@ mod tests {
         assert!(
             g.rows[0].paths[0]
                 .1
-                .contains(&format!("L {} {}", PAD, ROW_H - 4.0))
+                .contains(&format!("L {} {}", COL_W - 4.0, PAD))
         );
+    }
+
+    #[test]
+    fn labels_that_would_overlap_go_to_the_next_row() {
+        let mut a = n("a", &["b"]);
+        a.refs = vec!["main".into(), "origin/feature-long".into()];
+        let mut b = n("b", &[]);
+        b.refs = vec!["v1".into()];
+        let g = layout(vec![a, b]);
+        let (labels, rows) = place_labels(&g);
+        let at: Vec<(usize, usize)> = labels.iter().map(|l| (l.col, l.row)).collect();
+        assert_eq!(at, vec![(0, 0), (0, 1), (1, 2)]);
+        assert_eq!(rows, 3);
     }
 
     #[test]
