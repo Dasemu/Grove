@@ -102,6 +102,8 @@ pub struct Commit {
     pub message: String,
     pub author: String,
     pub date: String,
+    /// Parent commit ids (two or more for a merge).
+    pub parents: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1030,6 +1032,13 @@ fn commit(c: &Value) -> Commit {
         message,
         author,
         date: s(&c["commit"]["author"], "date"),
+        parents: c["parents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|p| s(p, "sha"))
+            .filter(|p| !p.is_empty())
+            .collect(),
     }
 }
 

@@ -2,7 +2,7 @@
 // (code, commits, pull requests, issues, actions, local changes) and accounts. All data comes
 // from Rust through the `Hub` global; the components only lay it out and report clicks.
 
-import { Button, CheckBox, ComboBox, LineEdit, Palette, TextEdit } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, Palette, ScrollView, TextEdit } from "std-widgets.slint";
 import { Out, Tone, Theme, Card, Badge, H1, Muted, Term, Icon } from "common.slint";
 
 export struct MdLine {
@@ -55,6 +55,36 @@ export struct CommitRow {
     title: string,
     author: string,
     date: string,
+}
+
+// Commit graph (Code tab), horizontal: one column per commit (newest on the left), one lane
+// per row. `paths` are SVG path commands per lane colour, in pixels inside the column; `y` is
+// the commit's lane position (see `src/graph.rs`).
+export struct GraphPath {
+    d: string,
+    color: int,
+}
+
+export struct GraphRow {
+    sha: string,
+    short: string,
+    title: string,
+    author: string,
+    date: string,
+    refs: [string],
+    y: float,
+    color: int,
+    merge: bool,
+    paths: [GraphPath],
+}
+
+// A branch or tag label in the band above the lanes, at column `col`, band row `row`.
+export struct GraphLabel {
+    text: string,
+    col: int,
+    row: int,
+    y: float,
+    color: int,
 }
 
 export struct DiffLine {
@@ -185,6 +215,13 @@ export global Hub {
     in property <[DiffLine]> file-lines;
     in property <string> readme-name;
     in property <[MdLine]> readme;
+    in property <[GraphRow]> graph;
+    in property <[GraphLabel]> graph-labels;
+    // Height of the lanes area and rows of the label band.
+    in property <float> graph-height: 36;
+    in property <int> graph-band;
+    in property <string> graph-note;
+    in-out property <int> graph-sel;
     in property <[CommitRow]> commits;
     in property <bool> commit-open;
     in property <CommitRow> commit;
@@ -246,6 +283,7 @@ export global Hub {
     callback open-entry(string, string);
     callback code-up();
     callback open-commit(string);
+    callback open-graph-commit(string);
     callback close-commit();
     callback pr-filter(string);
     callback open-pr(int);
@@ -577,6 +615,153 @@ component CommitLine inherits Rectangle {
             text: c.author + " · " + c.date;
             font-size: 11px;
             wrap: no-wrap;
+        }
+    }
+}
+
+// Lane colours of the commit graph (readable on the dark and the light theme).
+global Lanes {
+    pure public function of(i: int) -> color {
+        return [#4493f8, #3fb950, #d29922, #ab7df8, #f85149, #39c5cf, #db61a2, #f0883e][Math.mod(i, 8)];
+    }
+}
+
+// The horizontal commit graph: a label band, the lanes, and below them the commit under the
+// pointer (or the newest one). Clicking a commit opens it.
+component GraphStrip inherits VerticalLayout {
+    property <length> colw: 26px;
+    property <length> band: Hub.graph-band * 20px + (Hub.graph-band > 0 ? 4px : 0px);
+    property <GraphRow> cur: Hub.graph[Hub.graph-sel];
+    spacing: 8px;
+    ScrollView {
+        height: root.band + Hub.graph-height * 1px + 14px;
+        content-width: Hub.graph.length * root.colw;
+        content-height: root.band + Hub.graph-height * 1px;
+        for r[i] in Hub.graph: Rectangle {
+            x: i * root.colw;
+            y: 0;
+            width: root.colw;
+            height: root.band + Hub.graph-height * 1px;
+            background: i == Hub.graph-sel ? Theme.selected : transparent;
+            // Slint fits the viewbox inside the element minus the stroke width: the element is
+            // one stroke wider so lines meet the next column exactly.
+            for p in r.paths: Path {
+                x: -1px;
+                y: root.band - 1px;
+                width: root.colw + 2px;
+                height: Hub.graph-height * 1px + 2px;
+                viewbox-width: 26;
+                viewbox-height: Hub.graph-height;
+                clip: true;
+                commands: p.d;
+                stroke: Lanes.of(p.color);
+                stroke-width: 2px;
+                fill: transparent;
+            }
+            Rectangle {
+                x: root.colw / 2 - 5px;
+                y: root.band + r.y * 1px - 5px;
+                width: 10px;
+                height: 10px;
+                border-radius: 5px;
+                background: r.merge ? Theme.surface : Lanes.of(r.color);
+                border-width: 2px;
+                border-color: Lanes.of(r.color);
+            }
+            TouchArea {
+                mouse-cursor: pointer;
+                changed has-hover => {
+                    if self.has-hover {
+                        Hub.graph-sel = i;
+                    }
+                }
+                clicked => {
+                    Hub.open-graph-commit(r.sha);
+                }
+            }
+        }
+        for l in Hub.graph-labels: Rectangle {
+            x: l.col * root.colw + root.colw / 2 - 6px;
+            y: l.row * 20px + 2px;
+            width: lbl.preferred-width + 12px;
+            height: 18px;
+            // Thin line down to the commit.
+            Rectangle {
+                x: 5px;
+                y: parent.height;
+                width: 1px;
+                height: root.band - l.row * 20px - 20px + l.y * 1px - 5px;
+                background: Lanes.of(l.color).with-alpha(0.5);
+            }
+            Rectangle {
+                border-radius: 9px;
+                background: Theme.surface;
+                Rectangle {
+                    border-radius: 9px;
+                    background: Lanes.of(l.color).with-alpha(0.2);
+                    border-width: 1px;
+                    border-color: Lanes.of(l.color);
+                }
+            }
+            lbl := Text {
+                text: l.text;
+                font-size: 11px;
+                color: Theme.fg;
+                vertical-alignment: center;
+                horizontal-alignment: center;
+            }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        Rectangle {
+            width: 10px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 10px;
+                    height: 10px;
+                    border-radius: 5px;
+                    background: Lanes.of(root.cur.color);
+                }
+            }
+        }
+        Text {
+            text: root.cur.short;
+            vertical-alignment: center;
+            font-family: "monospace";
+            font-size: 12px;
+            color: Theme.accent;
+        }
+
+        for name in root.cur.refs: VerticalLayout {
+            alignment: center;
+            Badge {
+                text: name;
+                key: "muted";
+            }
+        }
+
+        Text {
+            text: root.cur.title;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+
+        Muted {
+            text: root.cur.author + " · " + root.cur.date;
+            vertical-alignment: center;
+            font-size: 11px;
+            wrap: no-wrap;
+        }
+
+        Button {
+            text: "Open commit";
+            clicked => {
+                Hub.open-graph-commit(root.cur.sha);
+            }
         }
     }
 }
@@ -1312,6 +1497,26 @@ export component RepoView inherits VerticalLayout {
             }
         }
 
+        if Hub.file-name == "" && Hub.code-path == "" && Hub.graph.length > 0: Card {
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "Commit graph";
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                Muted {
+                    text: Hub.graph-note;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+            }
+
+            GraphStrip { }
+        }
         if Hub.file-name == "": Card {
             if Hub.entries.length == 0 && !Hub.loading: Muted {
                 text: "Empty.";

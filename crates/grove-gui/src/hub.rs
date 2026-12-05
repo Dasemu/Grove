@@ -3,7 +3,7 @@
 //! `grove_providers::forge::Client` (one per provider, cached with its login); results come back
 //! to the UI thread as plain data and are turned into Slint models there.
 
-use crate::{Ctx, MainWindow, md, toast};
+use crate::{Ctx, MainWindow, graph, log, md, toast};
 use grove_core::config::{Config, Group};
 use grove_core::git::Git;
 use grove_providers::forge::{self, Client, FileDiff, ReviewEvent};
@@ -18,8 +18,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{
-    AccountRow, ChangeRow, CheckRow, CommitRow, DiffLine, EntryRow, FileView, Hub, InboxRow,
-    ItemRow, JobRow, MdLine, NsInfo, Out, Post, RepoCard, RunRow,
+    AccountRow, ChangeRow, CheckRow, CommitRow, DiffLine, EntryRow, FileView, GraphLabel,
+    GraphPath, GraphRow, Hub, InboxRow, ItemRow, JobRow, MdLine, NsInfo, Out, Post, RepoCard,
+    RunRow,
 };
 
 /// Lines shown per file in a diff, and of a file or a job log.
@@ -127,6 +128,10 @@ struct HubState {
     changes: Vec<(String, String, bool)>,
     wts: Vec<(String, PathBuf)>,
     busy: u32,
+    /// The repository's commit graph (one row per commit).
+    graph: Vec<GraphRow>,
+    /// The Commits tab lists the graph's commits (a commit was opened from the graph).
+    commits_from_graph: bool,
 }
 
 thread_local! {
@@ -977,9 +982,132 @@ pub fn open_repo(ctx: &Ctx, key: &str, tab: &str) {
             default_branch: p.default_branch.clone(),
         })
     });
+    hub.set_graph(model(vec![]));
+    hub.set_graph_labels(model(vec![]));
+    hub.set_graph_sel(0);
+    HS.with(|h| {
+        let mut h = h.borrow_mut();
+        h.graph.clear();
+        h.commits_from_graph = false;
+    });
     ui.set_view("frepo".into());
     load_branches(ctx);
+    load_graph(ctx);
     load_tab(ctx, tab);
+}
+
+// ---------- commit graph ----------
+
+fn graph_rows(g: graph::Graph) -> Vec<GraphRow> {
+    g.nodes
+        .into_iter()
+        .zip(g.rows)
+        .map(|(n, r)| GraphRow {
+            short: n.sha.chars().take(8).collect::<String>().into(),
+            sha: n.sha.into(),
+            title: n.title.into(),
+            author: n.author.into(),
+            date: ago(&n.date).into(),
+            refs: model(n.refs.into_iter().map(SharedString::from).collect()),
+            y: graph::lane_y(r.lane),
+            color: r.color as i32,
+            merge: r.merge,
+            paths: model(
+                r.paths
+                    .into_iter()
+                    .map(|(c, d)| GraphPath {
+                        d: d.into(),
+                        color: c as i32,
+                    })
+                    .collect(),
+            ),
+        })
+        .collect()
+}
+
+/// Reads the commit graph of every branch: from the local clone when there is one, else from
+/// the forge.
+fn load_graph(ctx: &Ctx) {
+    let Some(t) = target() else { return };
+    let epoch_id = REPO_GEN.load(Ordering::SeqCst);
+    bg_on(
+        &REPO_GEN,
+        &ctx.weak,
+        epoch_id,
+        move |cfg| {
+            if let Some(p) = &t.path
+                && let Ok(v) = graph::local(&p.join(".bare"))
+                && !v.is_empty()
+            {
+                return Ok((v, "all branches · local clone".to_string()));
+            }
+            let c = conn(cfg, &t.pid)?;
+            let def = c
+                .client
+                .repo(&t.owner, &t.name)
+                .map(|i| i.default_branch)
+                .unwrap_or(t.default_branch.clone());
+            let mut b = c.client.branches(&t.owner, &t.name)?;
+            b.sort_by_key(|x| (x != &def, x.clone()));
+            let v = graph::remote(&c.client, &t.owner, &t.name, &b)?;
+            Ok((v, "recent commits of each branch · forge".to_string()))
+        },
+        |ui, r| match r {
+            Ok((v, src)) => {
+                let n = v.len();
+                let g = graph::layout(v);
+                let (labels, band) = graph::place_labels(&g);
+                let hub = ui.global::<Hub>();
+                hub.set_graph_height(g.height);
+                hub.set_graph_band(band as i32);
+                hub.set_graph_labels(model(
+                    labels
+                        .into_iter()
+                        .map(|l| GraphLabel {
+                            text: l.text.into(),
+                            col: l.col as i32,
+                            row: l.row as i32,
+                            y: graph::lane_y(g.rows[l.col].lane),
+                            color: l.color as i32,
+                        })
+                        .collect(),
+                ));
+                hub.set_graph_note(
+                    format!("{n} commit{} · {src}", if n == 1 { "" } else { "s" }).into(),
+                );
+                let rows = graph_rows(g);
+                hub.set_graph_sel(0);
+                hub.set_graph(model(rows.clone()));
+                HS.with(|h| h.borrow_mut().graph = rows);
+            }
+            // The graph is an extra: an error leaves it out, the tab's own error is enough.
+            Err(e) => log::line(&format!("commit graph: {e:#}")),
+        },
+    );
+}
+
+/// Opens a commit of the graph on the Commits tab, which then lists the graph's commits until
+/// it is closed.
+fn open_graph_commit(ctx: &Ctx, sha: &str) {
+    let Some(ui) = ctx.weak.upgrade() else { return };
+    let hub = ui.global::<Hub>();
+    let rows: Vec<CommitRow> = HS.with(|h| {
+        h.borrow()
+            .graph
+            .iter()
+            .map(|g| CommitRow {
+                sha: g.sha.clone(),
+                short: g.short.clone(),
+                title: g.title.clone(),
+                author: g.author.clone(),
+                date: g.date.clone(),
+            })
+            .collect()
+    });
+    HS.with(|h| h.borrow_mut().commits_from_graph = true);
+    hub.set_commits(model(rows));
+    hub.set_tab("commits".into());
+    open_commit(ctx, sha);
 }
 
 fn target() -> Option<Target> {
@@ -2229,7 +2357,12 @@ pub fn wire(ui: &MainWindow, ctx: &Ctx, config_path: Option<PathBuf>) {
         if let Some(ui) = c.weak.upgrade() {
             ui.global::<Hub>().set_commit_open(false);
         }
+        if HS.with(|h| std::mem::take(&mut h.borrow_mut().commits_from_graph)) {
+            load_commits(&c);
+        }
     });
+    let c = ctx.clone();
+    hub.on_open_graph_commit(move |s| open_graph_commit(&c, &s));
     let c = ctx.clone();
     hub.on_pr_filter(move |_| load_pulls(&c));
     let c = ctx.clone();
