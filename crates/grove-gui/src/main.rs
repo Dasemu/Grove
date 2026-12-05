@@ -6,6 +6,7 @@
 
 mod autostart;
 mod bridge;
+mod graph;
 mod hub;
 mod instance;
 mod log;

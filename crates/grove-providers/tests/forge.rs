@@ -232,3 +232,24 @@ fn file_contents_are_base64_decoded() {
     let c = client(ProviderKind::Gitea, &url);
     assert_eq!(c.file("o", "r", "main", "a.txt").unwrap(), "hello");
 }
+
+#[test]
+fn commits_carry_their_parents() {
+    let (url, rx) = mock(vec![(
+        200,
+        JSON,
+        r#"[{"sha":"m1","commit":{"message":"Merge x\n\nbody","author":{"name":"Ann","date":"2026-01-02T00:00:00Z"}},"author":null,"parents":[{"sha":"a1","url":"u"},{"sha":"b1","url":"u"}]}]"#,
+    )]);
+    let c = client(ProviderKind::Gitea, &url);
+    let v = c.commits("acme", "api", "main").unwrap();
+    let req = rx.recv().unwrap();
+    assert!(
+        req.starts_with("GET /api/v1/repos/acme/api/commits?sha=main&limit=50"),
+        "{req}"
+    );
+    assert_eq!(v[0].parents, vec!["a1".to_string(), "b1".to_string()]);
+    assert_eq!(
+        (v[0].title.as_str(), v[0].author.as_str()),
+        ("Merge x", "Ann")
+    );
+}

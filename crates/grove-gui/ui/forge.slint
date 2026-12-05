@@ -57,6 +57,26 @@ export struct CommitRow {
     date: string,
 }
 
+// Commit graph (Code tab): one row per commit; `paths` are SVG path commands per lane colour,
+// in pixels inside the row (see `src/graph.rs`).
+export struct GraphPath {
+    d: string,
+    color: int,
+}
+
+export struct GraphRow {
+    sha: string,
+    short: string,
+    title: string,
+    author: string,
+    date: string,
+    refs: [string],
+    x: float,
+    color: int,
+    merge: bool,
+    paths: [GraphPath],
+}
+
 export struct DiffLine {
     kind: string,
     text: string,
@@ -185,6 +205,10 @@ export global Hub {
     in property <[DiffLine]> file-lines;
     in property <string> readme-name;
     in property <[MdLine]> readme;
+    in property <[GraphRow]> graph;
+    in property <float> graph-width: 24;
+    in property <string> graph-note;
+    in property <bool> graph-more;
     in property <[CommitRow]> commits;
     in property <bool> commit-open;
     in property <CommitRow> commit;
@@ -246,6 +270,8 @@ export global Hub {
     callback open-entry(string, string);
     callback code-up();
     callback open-commit(string);
+    callback open-graph-commit(string);
+    callback graph-show-more();
     callback close-commit();
     callback pr-filter(string);
     callback open-pr(int);
@@ -577,6 +603,99 @@ component CommitLine inherits Rectangle {
             text: c.author + " · " + c.date;
             font-size: 11px;
             wrap: no-wrap;
+        }
+    }
+}
+
+// Lane colours of the commit graph (readable on the dark and the light theme).
+global Lanes {
+    pure public function of(i: int) -> color {
+        return [#4493f8, #3fb950, #d29922, #ab7df8, #f85149, #39c5cf, #db61a2, #f0883e][Math.mod(i, 8)];
+    }
+}
+
+component GraphLine inherits Rectangle {
+    in property <GraphRow> r;
+    callback clicked;
+    height: 28px;
+    background: ta.has-hover ? Theme.hover : transparent;
+    border-radius: 4px;
+    ta := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-right: 6px;
+        spacing: 8px;
+        Rectangle {
+            width: Hub.graph-width * 1px;
+            for p in r.paths: Path {
+                x: 0;
+                y: 0;
+                width: Hub.graph-width * 1px;
+                height: 28px;
+                viewbox-width: Hub.graph-width;
+                viewbox-height: 28;
+                clip: true;
+                commands: p.d;
+                stroke: Lanes.of(p.color);
+                stroke-width: 2px;
+                fill: transparent;
+            }
+            Rectangle {
+                x: r.x * 1px - 5px;
+                y: 9px;
+                width: 10px;
+                height: 10px;
+                border-radius: 5px;
+                background: r.merge ? Theme.surface : Lanes.of(r.color);
+                border-width: 2px;
+                border-color: Lanes.of(r.color);
+            }
+        }
+
+        for name in r.refs: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                height: 18px;
+                width: lbl.preferred-width + 12px;
+                border-radius: 9px;
+                background: Lanes.of(r.color).with-alpha(0.18);
+                border-width: 1px;
+                border-color: Lanes.of(r.color);
+                lbl := Text {
+                    text: name;
+                    font-size: 11px;
+                    color: Theme.fg;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+
+        Text {
+            text: r.title;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+            min-width: 80px;
+        }
+
+        Muted {
+            text: r.author + " · " + r.date;
+            vertical-alignment: center;
+            font-size: 11px;
+            wrap: no-wrap;
+        }
+
+        Text {
+            text: r.short;
+            vertical-alignment: center;
+            font-family: "monospace";
+            font-size: 12px;
+            color: Theme.accent;
         }
     }
 }
@@ -1358,6 +1477,44 @@ export component RepoView inherits VerticalLayout {
                 spacing: 0px;
                 for l in Hub.file-lines: DiffText {
                     line: l;
+                }
+            }
+        }
+        if Hub.file-name == "" && Hub.code-path == "" && Hub.graph.length > 0: Card {
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "Commit graph";
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                Muted {
+                    text: Hub.graph-note;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+            }
+
+            VerticalLayout {
+                spacing: 0px;
+                for r in Hub.graph: GraphLine {
+                    r: r;
+                    clicked => {
+                        Hub.open-graph-commit(r.sha);
+                    }
+                }
+            }
+
+            if Hub.graph-more: HorizontalLayout {
+                alignment: start;
+                Button {
+                    text: "Show more";
+                    clicked => {
+                        Hub.graph-show-more();
+                    }
                 }
             }
         }
