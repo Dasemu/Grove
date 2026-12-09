@@ -87,6 +87,8 @@ Hidden CPU against a busy daemon (8 repos, 5 s fetch interval, ~4 events/s): abo
 - The activity list shows the first line of each message, repository errors are cut at 160 characters
   in the list (full text in the detail view).
 - Slint's wrapped text under-reports its height in layouts, so long text is elided, not wrapped.
+  (Later: Markdown lines wrap after all, as a `Text` with an explicit width whose parent takes
+  `preferred-height`; see `gui-forge-pages.md`.)
 - Side-by-side compare for `Diverged` stays in the CLI (`grove resolve --compare`).
 - Only the layout and read-only views were checked visually; forms and CLI-driven flows were not
   clicked through (no input injection available), only their parsing and logic are unit-tested.

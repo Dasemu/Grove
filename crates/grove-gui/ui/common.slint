@@ -142,6 +142,23 @@ export component Icon inherits Rectangle {
             : root.kind == "menu" ? "M 2 4 L 14 4 M 2 8 L 14 8 M 2 12 L 14 12"
             : root.kind == "swap" ? "M 3 5 L 13 5 M 10 2 L 13 5 L 10 8 M 13 11 L 3 11 M 6 8 L 3 11 L 6 14"
             : root.kind == "moon" ? "M 13 9.5 A 5.5 5.5 0 1 1 6.5 3 A 4.5 4.5 0 0 0 13 9.5 Z"
+            : root.kind == "code" ? "M 5.5 4 L 1.5 8 L 5.5 12 M 10.5 4 L 14.5 8 L 10.5 12"
+            : root.kind == "commit" ? "M 10.5 8 A 2.5 2.5 0 1 1 5.5 8 A 2.5 2.5 0 1 1 10.5 8 M 1 8 L 5.5 8 M 10.5 8 L 15 8"
+            : root.kind == "branch" ? "M 5.6 3 A 1.6 1.6 0 1 1 2.4 3 A 1.6 1.6 0 1 1 5.6 3 M 5.6 13 A 1.6 1.6 0 1 1 2.4 13 A 1.6 1.6 0 1 1 5.6 13 M 13.6 4.5 A 1.6 1.6 0 1 1 10.4 4.5 A 1.6 1.6 0 1 1 13.6 4.5 M 4 4.6 L 4 11.4 M 12 6.1 C 12 9 4 8 4 11.4"
+            : root.kind == "merged" ? "M 5.6 3 A 1.6 1.6 0 1 1 2.4 3 A 1.6 1.6 0 1 1 5.6 3 M 5.6 13 A 1.6 1.6 0 1 1 2.4 13 A 1.6 1.6 0 1 1 5.6 13 M 13.6 9 A 1.6 1.6 0 1 1 10.4 9 A 1.6 1.6 0 1 1 13.6 9 M 4 4.6 L 4 11.4 M 4 4.6 C 4 8 7 9 10.4 9"
+            : root.kind == "file" ? "M 3.5 1.5 L 9.5 1.5 L 12.5 4.5 L 12.5 14.5 L 3.5 14.5 Z M 9.5 1.5 L 9.5 4.5 L 12.5 4.5"
+            : root.kind == "check" ? "M 2.5 8.5 L 6 12 L 13.5 4"
+            : root.kind == "x" ? "M 3.5 3.5 L 12.5 12.5 M 12.5 3.5 L 3.5 12.5"
+            : root.kind == "clock" ? "M 14 8 A 6 6 0 1 1 2 8 A 6 6 0 1 1 14 8 M 8 4.5 L 8 8 L 10.5 9.5"
+            : root.kind == "book" ? "M 1.5 3 L 6 3 A 2 2 0 0 1 8 5 L 8 14 A 1.5 1.5 0 0 0 6.5 12.5 L 1.5 12.5 Z M 14.5 3 L 10 3 A 2 2 0 0 0 8 5 M 8 14 A 1.5 1.5 0 0 1 9.5 12.5 L 14.5 12.5 L 14.5 3"
+            : root.kind == "comment" ? "M 2 3 L 14 3 L 14 11 L 8 11 L 5 14 L 5 11 L 2 11 Z"
+            : root.kind == "play" ? "M 14 8 A 6 6 0 1 1 2 8 A 6 6 0 1 1 14 8 M 6.5 5.5 L 10.5 8 L 6.5 10.5 Z"
+            : root.kind == "link" ? "M 7 9 A 2.5 2.5 0 0 0 10.5 9 L 13 6.5 A 2.5 2.5 0 0 0 9.5 3 L 8.5 4 M 9 7 A 2.5 2.5 0 0 0 5.5 7 L 3 9.5 A 2.5 2.5 0 0 0 6.5 13 L 7.5 12"
+            : root.kind == "lock" ? "M 3.5 7.5 L 12.5 7.5 L 12.5 14 L 3.5 14 Z M 5.5 7.5 L 5.5 5 A 2.5 2.5 0 0 1 10.5 5 L 10.5 7.5"
+            : root.kind == "back" ? "M 10 3 L 5 8 L 10 13"
+            : root.kind == "dot" ? "M 10 8 A 2 2 0 1 1 6 8 A 2 2 0 1 1 10 8"
+            : root.kind == "down" ? "M 4 6 L 8 10 L 12 6"
+            : root.kind == "local" ? "M 2 3 L 14 3 L 14 11 L 2 11 Z M 5.5 14 L 10.5 14 M 8 11 L 8 14"
             : "M 8 8 L 8 8";
     }
 }
@@ -188,3 +205,63 @@ export component NavItem inherits Rectangle {
     }
 }
 
+
+// A GitHub-style button: `primary` (green), `default` (subtle) or `danger`; an optional icon.
+export component GhButton inherits Rectangle {
+    in property <string> text;
+    in property <string> icon;
+    in property <string> kind: "default";
+    in property <bool> enabled: true;
+    in property <bool> compact;
+    callback clicked;
+    property <color> base: root.kind == "primary" ? (Theme.dark ? #238636 : #1f883d) : root.kind == "accent" ? (Theme.dark ? #1f6feb : #0969da) : Theme.subtle;
+    height: root.compact ? 28px : 32px;
+    width: lay.preferred-width;
+    border-radius: 6px;
+    background: !root.enabled ? root.base.with-alpha(0.5) : ta.pressed ? root.base.darker(0.15) : ta.has-hover ? root.base.brighter(0.12) : root.base;
+    border-width: 1px;
+    border-color: root.kind == "default" || root.kind == "danger" ? Theme.border : root.base.brighter(0.2);
+    lay := HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 6px;
+        alignment: center;
+        if root.icon != "": VerticalLayout {
+            alignment: center;
+            Icon {
+                kind: root.icon;
+                tint: root.kind == "danger" ? Theme.closed : root.kind == "default" ? Theme.muted : #ffffff;
+            }
+        }
+        Text {
+            text: root.text;
+            vertical-alignment: center;
+            font-size: root.compact ? 12px : 13px;
+            font-weight: 600;
+            color: !root.enabled ? (root.kind == "default" ? Theme.muted : #ffffffaa) : root.kind == "danger" ? Theme.closed : root.kind == "default" ? Theme.fg : #ffffff;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// A round icon status mark, like the ones in GitHub's merge box.
+export component StatusMark inherits Rectangle {
+    // ok, bad, pending, neutral
+    in property <string> state;
+    in property <length> size: 30px;
+    width: root.size;
+    height: root.size;
+    border-radius: root.size / 2;
+    background: root.state == "ok" ? (Theme.dark ? #238636 : #1f883d) : root.state == "bad" ? (Theme.dark ? #da3633 : #cf222e) : root.state == "pending" ? (Theme.dark ? #9e6a03 : #bf8700) : Theme.subtle;
+    Icon {
+        kind: root.state == "ok" ? "check" : root.state == "bad" ? "x" : root.state == "pending" ? "dot" : "merged";
+        tint: root.state == "neutral" ? Theme.muted : #ffffff;
+    }
+}

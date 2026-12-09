@@ -1,0 +1,71 @@
+# GitHub-style repository, pull request and issue pages
+
+Status: **implemented**. Follows the commit graph (`commit-graph.md`); the user compared the
+GUI side by side with GitHub and asked for the same clarity.
+
+## What changed
+
+- **Repository header**: repo icon, `owner / name`, an outlined Public/Private pill, and
+  Open / Clone / Open in browser buttons. Tabs as on GitHub: icon, label, a counter (commits,
+  open pull requests, open issues) and an orange underline; the tab row scrolls sideways
+  instead of widening a narrow window.
+- **Code tab**: branch picker and branch count, the commit graph, then a file box whose header
+  is the branch's last commit (avatar, author, subject, short id, age, "N Commits" which opens
+  the Commits tab) and whose rows show a folder or file icon, the name, the subject and age of
+  the last commit touching it. The README sits in its own box with a "README" tab header.
+  Wide windows (over 1280 px) get an **About** sidebar: description, link, branches, commits,
+  open pull requests and issues, whether the repo is on this machine, and a **Languages** bar
+  with GitHub's colours (`GET /repos/{o}/{r}/languages`, GitHub and Gitea/Forgejo alike).
+- **Local first**: for a repository on this machine, the tree, files, README and last commits
+  come from the bare clone (`src/local.rs`: `ls-tree`, `show`, `log -1`, `rev-list --count`),
+  reading the remote-tracking branch (what the forge shows) or else the local branch. It is
+  instant and works offline; the forge is used when the repo is not here or the branch is not
+  in the clone. Branches fall back to the clone when the forge cannot be reached.
+- **Pull requests**: a list box with Open / Closed / All toggles and rows with state icons
+  (open green, merged purple, closed red). The detail page has the big title with a muted
+  `#n`, a state pill (Open, Draft, Merged, Closed), "author wants to merge N commits into
+  `base` from `head`", tabs with counts (conversation, commits, checks, files changed) and the
+  diff stat. The conversation is a timeline of comment boxes with avatars; approvals and
+  change requests are event lines. The **merge box** reads like GitHub's: "All checks have
+  passed / Some checks were not successful / haven't completed yet" (opens the Checks tab),
+  "No conflicts with base branch" or why it cannot be merged automatically, a draft notice,
+  and one green "Merge pull request" button with the method (merge commit, squash, rebase) in
+  a menu next to it, confirmed in a second step. Commits, checks and changed files are read
+  when the pull request opens, so the counters and tabs are ready.
+- **Issues**: the same list box, page header and comment timeline.
+- **Comment box**: avatar, "Add a comment", and the actions on the right (close or reopen,
+  request changes, approve, comment).
+- **Markdown** now wraps to the width of its box instead of being cut at 100 columns with an
+  ellipsis: `md::render` is called with `NO_WRAP` and `MdText` wraps prose itself (its height
+  follows the wrapped text; `min-width: 0` keeps long lines from widening the page). Code
+  blocks keep their lines.
+
+## Rate limits (GitHub "secondary rate limit" on the home page)
+
+The home inbox ran one GitHub search per question plus one per namespace owner on every visit
+to Home or a namespace, and GitHub answered with 403 "You have exceeded a secondary rate
+limit". Now:
+
+- all owners go in one search (`user:a+user:b`, ORed by GitHub), so a refresh is four searches
+  whatever the number of namespaces;
+- the inbox is searched at most every 2 minutes (`INBOX_TTL`); visits in between show the
+  cached items, and only the refresh button forces a new search;
+- a provider that answers 403/429 with "rate limit" is left alone for 5 minutes
+  (`RATE_BACKOFF`); the home note says so ("rate limited by the forge, asking again in N min")
+  instead of showing GitHub's message.
+
+## Checked
+
+- Unit tests: local clone reads (branches, remote-tracking first, tree, files, last commit,
+  count), the languages endpoint, the single owners search, rate-limit recognition.
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`.
+- The GUI under Xvfb against a scripted Gitea-like server (repository, branches, languages,
+  pull request with commits, review, comments, statuses and diff, issues) and this
+  repository's bare clone: the Code tab with and without the About sidebar, the pull request
+  list and page with the merge box, the issue page, at 1000 px and 1440 px wide.
+
+## Not verified
+
+- Against the real GitHub and Gitea (only the scripted server); in particular how often the
+  back-off triggers with the user's namespaces.
+- Gitea's `mergeable` on old versions (shown as "checking" when it is missing).

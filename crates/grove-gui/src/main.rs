@@ -9,6 +9,7 @@ mod bridge;
 mod graph;
 mod hub;
 mod instance;
+mod local;
 mod log;
 mod md;
 mod model;
