@@ -232,3 +232,59 @@ fn file_contents_are_base64_decoded() {
     let c = client(ProviderKind::Gitea, &url);
     assert_eq!(c.file("o", "r", "main", "a.txt").unwrap(), "hello");
 }
+
+#[test]
+fn commits_carry_their_parents() {
+    let (url, rx) = mock(vec![(
+        200,
+        JSON,
+        r#"[{"sha":"m1","commit":{"message":"Merge x\n\nbody","author":{"name":"Ann","date":"2026-01-02T00:00:00Z"}},"author":null,"parents":[{"sha":"a1","url":"u"},{"sha":"b1","url":"u"}]}]"#,
+    )]);
+    let c = client(ProviderKind::Gitea, &url);
+    let v = c.commits("acme", "api", "main").unwrap();
+    let req = rx.recv().unwrap();
+    assert!(
+        req.starts_with("GET /api/v1/repos/acme/api/commits?sha=main&limit=50"),
+        "{req}"
+    );
+    assert_eq!(v[0].parents, vec!["a1".to_string(), "b1".to_string()]);
+    assert_eq!(
+        (v[0].title.as_str(), v[0].author.as_str()),
+        ("Merge x", "Ann")
+    );
+}
+
+#[test]
+fn languages_are_shares_largest_first() {
+    let (url, rx) = mock(vec![(200, JSON, r#"{"Shell":25,"Rust":75}"#)]);
+    let c = client(ProviderKind::Github, &url);
+    let v = c.languages("o", "r").unwrap();
+    assert!(rx.recv().unwrap().starts_with("GET /repos/o/r/languages "));
+    assert_eq!(
+        v,
+        vec![("Rust".to_string(), 75.0), ("Shell".to_string(), 25.0)]
+    );
+}
+
+#[test]
+fn github_inbox_asks_for_all_owners_in_one_search() {
+    let item = r#"{"items":[{"repository_url":"https://api.github.com/repos/acme/api","number":9,"title":"t","user":{"login":"x"},"updated_at":"2026-01-01T00:00:00Z"}]}"#;
+    let empty = r#"{"items":[]}"#;
+    let (url, rx) = mock(vec![
+        (200, JSON, empty),
+        (200, JSON, empty),
+        (200, JSON, empty),
+        (200, JSON, item),
+    ]);
+    let c = client(ProviderKind::Github, &url);
+    let v = c
+        .inbox("alice", &["acme".to_string(), "alice".to_string()])
+        .unwrap();
+    let reqs: Vec<String> = (0..4).map(|_| rx.recv().unwrap()).collect();
+    assert!(
+        reqs[3].starts_with("GET /search/issues?q=is:open+user:acme+user:alice+archived:false"),
+        "{}",
+        reqs[3]
+    );
+    assert_eq!(v[0].reason, "in acme");
+}

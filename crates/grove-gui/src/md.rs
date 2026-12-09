@@ -1,14 +1,14 @@
 //! Markdown (READMEs, pull request and issue bodies, comments) to display lines.
 //!
-//! Slint's wrapped text under-reports its height inside layouts (see `docs/phase7.md`), so text
-//! is wrapped here, at a fixed column, and every display line is one unwrapped `Text`. Inline
-//! styling (bold, italics, links) is flattened; block structure (headings, lists, quotes, code,
-//! rules) is kept as the line `kind`.
+//! The GUI renders with [`NO_WRAP`] and lets each prose line wrap to the available width
+//! (`MdText` in `forge.slint` sizes itself from the wrapped text); `wrap` stays for callers that
+//! need a fixed column. Inline styling (bold, italics, links) is flattened; block structure
+//! (headings, lists, quotes, code, rules) is kept as the line `kind`.
 
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
-/// Default wrap column for prose.
-pub const WRAP: usize = 100;
+/// No wrapping here: the UI wraps prose to its width (`MdText`).
+pub const NO_WRAP: usize = 1_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Line {

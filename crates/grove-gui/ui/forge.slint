@@ -2,8 +2,8 @@
 // (code, commits, pull requests, issues, actions, local changes) and accounts. All data comes
 // from Rust through the `Hub` global; the components only lay it out and report clicks.
 
-import { Button, CheckBox, ComboBox, LineEdit, Palette, TextEdit } from "std-widgets.slint";
-import { Out, Tone, Theme, Card, Badge, H1, Muted, Term, Icon } from "common.slint";
+import { Button, CheckBox, ComboBox, LineEdit, Palette, ScrollView, TextEdit } from "std-widgets.slint";
+import { Out, Tone, Theme, Card, Badge, H1, Muted, Term, Icon, GhButton, StatusMark } from "common.slint";
 
 export struct MdLine {
     kind: string,
@@ -57,6 +57,36 @@ export struct CommitRow {
     date: string,
 }
 
+// Commit graph (Code tab), horizontal: one column per commit (newest on the left), one lane
+// per row. `paths` are SVG path commands per lane colour, in pixels inside the column; `y` is
+// the commit's lane position (see `src/graph.rs`).
+export struct GraphPath {
+    d: string,
+    color: int,
+}
+
+export struct GraphRow {
+    sha: string,
+    short: string,
+    title: string,
+    author: string,
+    date: string,
+    refs: [string],
+    y: float,
+    color: int,
+    merge: bool,
+    paths: [GraphPath],
+}
+
+// A branch or tag label in the band above the lanes, at column `col`, band row `row`.
+export struct GraphLabel {
+    text: string,
+    col: int,
+    row: int,
+    y: float,
+    color: int,
+}
+
 export struct DiffLine {
     kind: string,
     text: string,
@@ -74,6 +104,45 @@ export struct EntryRow {
     path: string,
     kind: string,
     size: string,
+    // Last commit touching the entry (local clones only).
+    msg: string,
+    age: string,
+}
+
+// The last commit of the branch shown on the Code tab.
+export struct LastCommit {
+    sha: string,
+    short: string,
+    author: string,
+    initial: string,
+    title: string,
+    date: string,
+}
+
+export struct Lang {
+    name: string,
+    pct: float,
+    color: color,
+}
+
+// What the pull request header, tabs and merge box count.
+export struct PrInfo {
+    base: string,
+    head: string,
+    commits: int,
+    files: int,
+    additions: int,
+    deletions: int,
+    checks: int,
+    checks-ok: int,
+    checks-failed: int,
+    checks-pending: int,
+    // yes, no, unknown
+    mergeable: string,
+    draft: bool,
+    comments: int,
+    created: string,
+    initial: string,
 }
 
 export struct RunRow {
@@ -95,6 +164,7 @@ export struct JobRow {
 
 export struct Post {
     author: string,
+    initial: string,
     date: string,
     review: string,
     lines: [MdLine],
@@ -185,6 +255,21 @@ export global Hub {
     in property <[DiffLine]> file-lines;
     in property <string> readme-name;
     in property <[MdLine]> readme;
+    in property <LastCommit> latest;
+    in property <int> commit-count: -1;
+    in property <int> branch-count;
+    in property <[Lang]> languages;
+    in property <int> open-pulls: -1;
+    in property <PrInfo> pr-info;
+    in-out property <bool> merge-confirm;
+    in-out property <int> merge-method;
+    in property <[GraphRow]> graph;
+    in property <[GraphLabel]> graph-labels;
+    // Height of the lanes area and rows of the label band.
+    in property <float> graph-height: 36;
+    in property <int> graph-band;
+    in property <string> graph-note;
+    in-out property <int> graph-sel;
     in property <[CommitRow]> commits;
     in property <bool> commit-open;
     in property <CommitRow> commit;
@@ -205,6 +290,8 @@ export global Hub {
     in property <[ItemRow]> issues;
     in property <bool> issue-open;
     in property <ItemRow> issue;
+    in property <string> issue-initial;
+    in property <string> issue-created;
     in property <[MdLine]> issue-body;
     in property <[Post]> issue-posts;
     in property <[RunRow]> runs;
@@ -246,6 +333,7 @@ export global Hub {
     callback open-entry(string, string);
     callback code-up();
     callback open-commit(string);
+    callback open-graph-commit(string);
     callback close-commit();
     callback pr-filter(string);
     callback open-pr(int);
@@ -286,39 +374,168 @@ component Clickable inherits Rectangle {
     }
 }
 
+// A tab like GitHub's: optional icon and counter, an orange underline when active.
 component Tab inherits Rectangle {
     in property <string> text;
+    in property <string> icon;
+    in property <int> count: -1;
     in property <bool> active;
     callback clicked;
-    height: 30px;
-    width: label.preferred-width + 24px;
-    border-radius: 6px;
-    background: active ? Theme.selected : ta.has-hover ? Theme.hover : transparent;
+    height: 40px;
+    width: lay.preferred-width + 8px;
     if root.active: Rectangle {
         y: parent.height - 2px;
         height: 2px;
-        x: 8px;
-        width: parent.width - 16px;
-        background: #f78166;
+        border-radius: 1px;
+        background: #fd8c73;
     }
-    label := Text {
-        text: root.text;
-        vertical-alignment: center;
-        horizontal-alignment: center;
-        color: Theme.fg;
-        font-weight: root.active ? 600 : 400;
+    Rectangle {
+        y: 6px;
+        height: parent.height - 14px;
+        border-radius: 6px;
+        background: ta.has-hover ? Theme.hover : transparent;
+    }
+    lay := HorizontalLayout {
+        x: 4px;
+        padding-left: 8px;
+        padding-right: 8px;
+        padding-bottom: 4px;
+        spacing: 7px;
+        if root.icon != "": VerticalLayout {
+            alignment: center;
+            Icon {
+                kind: root.icon;
+            }
+        }
+        Text {
+            text: root.text;
+            vertical-alignment: center;
+            color: Theme.fg;
+            font-size: 14px;
+            font-weight: root.active ? 600 : 400;
+        }
+        if root.count >= 0: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                height: 18px;
+                width: max(18px, n.preferred-width + 12px);
+                border-radius: 9px;
+                background: Theme.dark ? #2f3742 : #dde3ea;
+                n := Text {
+                    text: root.count;
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: Theme.fg;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
     }
 
     ta := TouchArea {
+        mouse-cursor: pointer;
         clicked => {
             root.clicked();
         }
     }
 }
 
+// A row of tabs over a full-width bottom border. It scrolls sideways instead of widening the
+// page when the window is narrow.
+component TabBar inherits Rectangle {
+    height: 40px;
+    min-width: 0px;
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.border;
+    }
+    Flickable {
+        content-width: max(self.width, row.preferred-width);
+        content-height: self.height;
+        row := HorizontalLayout {
+            height: 40px;
+            alignment: start;
+            spacing: 0px;
+            @children
+        }
+    }
+}
+
+// A branch name in a monospace pill, like GitHub's base/head labels.
+component BranchPill inherits Rectangle {
+    in property <string> text;
+    height: 22px;
+    width: t.preferred-width + 12px;
+    border-radius: 6px;
+    background: Theme.accent.with-alpha(0.15);
+    t := Text {
+        text: root.text;
+        font-family: "monospace";
+        font-size: 12px;
+        color: Theme.accent;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// The big state pill of a pull request or issue (Open, Draft, Merged, Closed).
+component StatePill inherits Rectangle {
+    in property <string> state;
+    in property <bool> pull;
+    in property <bool> draft;
+    property <color> c: root.draft && root.state == "open" ? #6e7681 : root.state == "open" ? (Theme.dark ? #238636 : #1f883d) : root.state == "merged" ? (Theme.dark ? #8957e5 : #8250df) : root.pull ? (Theme.dark ? #da3633 : #cf222e) : (Theme.dark ? #8957e5 : #8250df);
+    height: 32px;
+    width: lay.preferred-width;
+    border-radius: 16px;
+    background: root.c;
+    lay := HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 14px;
+        spacing: 6px;
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                kind: root.state == "merged" ? "merged" : root.pull ? "pull" : root.state == "open" ? "issue" : "check";
+                tint: #ffffff;
+            }
+        }
+        Text {
+            text: root.draft && root.state == "open" ? "Draft" : root.state == "open" ? "Open" : root.state == "merged" ? "Merged" : "Closed";
+            color: #ffffff;
+            font-weight: 600;
+            font-size: 14px;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// A round avatar with an initial (no images are downloaded).
+export component Avatar inherits Rectangle {
+    in property <string> initial;
+    in property <length> size: 32px;
+    width: size;
+    height: size;
+    border-radius: size / 2;
+    background: Theme.accent.with-alpha(0.25);
+    border-width: 1px;
+    border-color: Theme.border;
+    Text {
+        text: root.initial;
+        color: Theme.fg;
+        font-weight: 700;
+        font-size: root.size * 0.45;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
 // One markdown display line (already wrapped in Rust).
 component MdText inherits Rectangle {
     in property <MdLine> line;
+    // The text wraps (or elides) to whatever width it gets: it must never widen the page.
+    min-width: 0px;
     height: line.kind == "gap" ? 8px : line.kind == "hr" ? 9px : t.preferred-height + (line.kind == "code" ? 2px : 0px);
     background: line.kind == "code" ? Palette.foreground.with-alpha(0.06) : transparent;
     if line.kind == "hr": Rectangle {
@@ -331,6 +548,8 @@ component MdText inherits Rectangle {
         width: parent.width - self.x;
         text: line.text;
         visible: line.kind != "hr" && line.kind != "gap";
+        // Prose wraps to the width (`md.rs` no longer wraps); code keeps its lines.
+        wrap: line.kind == "code" ? no-wrap : word-wrap;
         overflow: elide;
         font-family: line.kind == "code" ? "monospace" : "";
         font-size: line.kind == "h1" ? 20px : line.kind == "h2" ? 17px : line.kind == "h3" ? 15px : line.kind == "code" ? 12px : 13px;
@@ -513,36 +732,106 @@ component InboxLine inherits Rectangle {
     }
 }
 
+// A pull request or issue in a list, like GitHub's: state icon, title, number and author.
 component ItemLine inherits Rectangle {
     in property <ItemRow> it;
+    in property <bool> pull;
+    in property <bool> first;
     callback clicked;
     height: row.preferred-height;
-    TouchArea {
+    background: ta.has-hover ? Theme.hover : transparent;
+    ta := TouchArea {
+        mouse-cursor: pointer;
         clicked => {
             root.clicked();
         }
     }
 
+    if !root.first: Rectangle {
+        y: 0px;
+        height: 1px;
+        background: Theme.border;
+    }
     row := HorizontalLayout {
-        padding: 6px;
-        spacing: 8px;
-        StateBadge {
-            state: it.state;
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: start;
+            padding-top: 2px;
+            Icon {
+                kind: it.state == "merged" ? "merged" : root.pull ? "pull" : it.state == "open" ? "issue" : "check";
+                tint: it.state == "open" ? Theme.open : it.state == "merged" || !root.pull ? Theme.merged : Theme.closed;
+            }
         }
 
         VerticalLayout {
             horizontal-stretch: 1;
+            spacing: 4px;
             Text {
-                text: "#" + it.number + "  " + it.title;
+                text: it.title;
                 overflow: elide;
+                font-size: 15px;
                 font-weight: 600;
+                color: Theme.fg;
             }
 
-            Muted {
-                text: it.author + " · " + it.updated + (it.meta != "" ? " · " + it.meta : "");
-                font-size: 11px;
-                wrap: no-wrap;
+            Text {
+                text: "#" + it.number + " by " + it.author + " · updated " + it.updated + (it.meta != "" ? " · " + it.meta : "");
+                font-size: 12px;
+                color: Theme.muted;
                 overflow: elide;
+            }
+        }
+    }
+}
+
+// The header bar of an item list: open / closed / all toggles.
+component StateFilter inherits Rectangle {
+    in property <string> current;
+    in property <bool> pull;
+    callback picked(string);
+    height: 48px;
+    background: Theme.subtle;
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.border;
+    }
+    HorizontalLayout {
+        padding-left: 16px;
+        spacing: 18px;
+        alignment: start;
+        for s in [
+            { id: "open", label: "Open", icon: root.pull ? "pull" : "issue" },
+            { id: "closed", label: "Closed", icon: "check" },
+            { id: "all", label: "All", icon: "" },
+        ]: Rectangle {
+            width: l.preferred-width;
+            l := HorizontalLayout {
+                spacing: 6px;
+                if s.icon != "": VerticalLayout {
+                    alignment: center;
+                    Icon {
+                        kind: s.icon;
+                        tint: root.current == s.id ? Theme.fg : Theme.muted;
+                    }
+                }
+                Text {
+                    text: s.label;
+                    vertical-alignment: center;
+                    font-weight: root.current == s.id ? 600 : 400;
+                    color: root.current == s.id ? Theme.fg : Theme.muted;
+                }
+            }
+
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.picked(s.id);
+                }
             }
         }
     }
@@ -550,144 +839,421 @@ component ItemLine inherits Rectangle {
 
 component CommitLine inherits Rectangle {
     in property <CommitRow> c;
+    in property <bool> first;
     callback clicked;
     height: row.preferred-height;
-    TouchArea {
+    background: ta.has-hover ? Theme.hover : transparent;
+    ta := TouchArea {
+        mouse-cursor: pointer;
         clicked => {
             root.clicked();
         }
     }
 
+    if !root.first: Rectangle {
+        y: 0px;
+        height: 1px;
+        background: Theme.border;
+    }
     row := HorizontalLayout {
-        padding: 6px;
-        spacing: 10px;
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 12px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 4px;
+            Text {
+                text: c.title;
+                overflow: elide;
+                font-weight: 600;
+                color: Theme.fg;
+            }
+
+            Text {
+                text: c.author + " committed " + c.date;
+                font-size: 12px;
+                color: Theme.muted;
+                overflow: elide;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                height: 24px;
+                width: sha.preferred-width + 16px;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.border;
+                sha := Text {
+                    text: c.short;
+                    font-family: "monospace";
+                    font-size: 12px;
+                    color: Theme.fg;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
+
+// Lane colours of the commit graph (readable on the dark and the light theme).
+global Lanes {
+    pure public function of(i: int) -> color {
+        return [#4493f8, #3fb950, #d29922, #ab7df8, #f85149, #39c5cf, #db61a2, #f0883e][Math.mod(i, 8)];
+    }
+}
+
+// The horizontal commit graph: a label band, the lanes, and below them the commit under the
+// pointer (or the newest one). Clicking a commit opens it.
+component GraphStrip inherits VerticalLayout {
+    property <length> colw: 26px;
+    property <length> band: Hub.graph-band * 20px + (Hub.graph-band > 0 ? 4px : 0px);
+    property <GraphRow> cur: Hub.graph[Hub.graph-sel];
+    spacing: 8px;
+    ScrollView {
+        height: root.band + Hub.graph-height * 1px + 14px;
+        content-width: Hub.graph.length * root.colw;
+        content-height: root.band + Hub.graph-height * 1px;
+        for r[i] in Hub.graph: Rectangle {
+            x: i * root.colw;
+            y: 0;
+            width: root.colw;
+            height: root.band + Hub.graph-height * 1px;
+            background: i == Hub.graph-sel ? Theme.selected : transparent;
+            // Slint fits the viewbox inside the element minus the stroke width: the element is
+            // one stroke wider so lines meet the next column exactly.
+            for p in r.paths: Path {
+                x: -1px;
+                y: root.band - 1px;
+                width: root.colw + 2px;
+                height: Hub.graph-height * 1px + 2px;
+                viewbox-width: 26;
+                viewbox-height: Hub.graph-height;
+                clip: true;
+                commands: p.d;
+                stroke: Lanes.of(p.color);
+                stroke-width: 2px;
+                fill: transparent;
+            }
+            Rectangle {
+                x: root.colw / 2 - 5px;
+                y: root.band + r.y * 1px - 5px;
+                width: 10px;
+                height: 10px;
+                border-radius: 5px;
+                background: r.merge ? Theme.surface : Lanes.of(r.color);
+                border-width: 2px;
+                border-color: Lanes.of(r.color);
+            }
+            TouchArea {
+                mouse-cursor: pointer;
+                changed has-hover => {
+                    if self.has-hover {
+                        Hub.graph-sel = i;
+                    }
+                }
+                clicked => {
+                    Hub.open-graph-commit(r.sha);
+                }
+            }
+        }
+        for l in Hub.graph-labels: Rectangle {
+            x: l.col * root.colw + root.colw / 2 - 6px;
+            y: l.row * 20px + 2px;
+            width: lbl.preferred-width + 12px;
+            height: 18px;
+            // Thin line down to the commit.
+            Rectangle {
+                x: 5px;
+                y: parent.height;
+                width: 1px;
+                height: root.band - l.row * 20px - 20px + l.y * 1px - 5px;
+                background: Lanes.of(l.color).with-alpha(0.5);
+            }
+            Rectangle {
+                border-radius: 9px;
+                background: Theme.surface;
+                Rectangle {
+                    border-radius: 9px;
+                    background: Lanes.of(l.color).with-alpha(0.2);
+                    border-width: 1px;
+                    border-color: Lanes.of(l.color);
+                }
+            }
+            lbl := Text {
+                text: l.text;
+                font-size: 11px;
+                color: Theme.fg;
+                vertical-alignment: center;
+                horizontal-alignment: center;
+            }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        Rectangle {
+            width: 10px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 10px;
+                    height: 10px;
+                    border-radius: 5px;
+                    background: Lanes.of(root.cur.color);
+                }
+            }
+        }
         Text {
-            text: c.short;
+            text: root.cur.short;
+            vertical-alignment: center;
             font-family: "monospace";
-            color: #3b7dd9;
+            font-size: 12px;
+            color: Theme.accent;
+        }
+
+        for name in root.cur.refs: VerticalLayout {
+            alignment: center;
+            Badge {
+                text: name;
+                key: "muted";
+            }
         }
 
         Text {
-            text: c.title;
+            text: root.cur.title;
+            vertical-alignment: center;
             overflow: elide;
             horizontal-stretch: 1;
         }
 
         Muted {
-            text: c.author + " · " + c.date;
+            text: root.cur.author + " · " + root.cur.date;
+            vertical-alignment: center;
             font-size: 11px;
             wrap: no-wrap;
         }
+
+        Button {
+            text: "Open commit";
+            clicked => {
+                Hub.open-graph-commit(root.cur.sha);
+            }
+        }
+    }
+}
+
+// A comment like GitHub's: the avatar outside, a box with a header bar and the body.
+component CommentBox inherits HorizontalLayout {
+    in property <string> initial;
+    in property <string> author;
+    in property <string> action: "commented";
+    in property <string> date;
+    in property <[MdLine]> lines;
+    in property <string> empty: "No description provided.";
+    in property <bool> highlight;
+    spacing: 12px;
+    VerticalLayout {
+        alignment: start;
+        Avatar {
+            initial: root.initial;
+            size: 36px;
+        }
+    }
+
+    Rectangle {
+        horizontal-stretch: 1;
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: root.highlight ? Theme.accent.with-alpha(0.6) : Theme.border;
+        background: Theme.surface;
+        clip: true;
+        VerticalLayout {
+            Rectangle {
+                height: 40px;
+                background: root.highlight ? Theme.accent.with-alpha(0.1) : Theme.subtle;
+                Rectangle {
+                    y: parent.height - 1px;
+                    height: 1px;
+                    background: root.highlight ? Theme.accent.with-alpha(0.4) : Theme.border;
+                }
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    spacing: 5px;
+                    Text {
+                        text: root.author;
+                        font-weight: 600;
+                        color: Theme.fg;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: root.action + (root.date != "" ? " " + root.date : "");
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                }
+            }
+
+            VerticalLayout {
+                padding: 16px;
+                if root.lines.length == 0: Text {
+                    text: root.empty;
+                    color: Theme.muted;
+                    font-italic: true;
+                }
+                Markdown {
+                    lines: root.lines;
+                }
+            }
+        }
+    }
+}
+
+// A small event line in the timeline (a review without a body, for instance).
+component TimelineEvent inherits HorizontalLayout {
+    in property <string> state;
+    in property <string> author;
+    in property <string> text;
+    in property <string> date;
+    spacing: 12px;
+    padding-left: 22px;
+    StatusMark {
+        state: root.state;
+        size: 24px;
+    }
+
+    Text {
+        text: root.author;
+        font-weight: 600;
+        color: Theme.fg;
+        vertical-alignment: center;
+    }
+
+    Text {
+        text: root.text + " · " + root.date;
+        color: Theme.muted;
+        vertical-alignment: center;
+        overflow: elide;
+        horizontal-stretch: 1;
     }
 }
 
 component Posts inherits VerticalLayout {
     in property <[Post]> posts;
-    spacing: 10px;
+    spacing: 16px;
     alignment: start;
-    for p in posts: Card {
-        HorizontalLayout {
-            spacing: 6px;
-            Text {
-                text: p.author;
-                font-weight: 700;
-            }
-
-            Muted {
-                text: p.date;
-                font-size: 11px;
-            }
-
-            if p.review != "": StateBadge {
-                state: p.review;
-            }
-            Rectangle {
-                horizontal-stretch: 1;
-            }
+    for p in posts: VerticalLayout {
+        spacing: 10px;
+        if p.review == "APPROVED" || p.review == "CHANGES_REQUESTED": TimelineEvent {
+            state: p.review == "APPROVED" ? "ok" : "bad";
+            author: p.author;
+            text: p.review == "APPROVED" ? "approved these changes" : "requested changes";
+            date: p.date;
         }
-
-        Markdown {
+        if p.lines.length > 0 || (p.review != "APPROVED" && p.review != "CHANGES_REQUESTED"): CommentBox {
+            initial: p.initial;
+            author: p.author;
+            action: p.review != "" ? "reviewed" : "commented";
+            date: p.date;
             lines: p.lines;
+            empty: "";
         }
     }
 }
 
-component Composer inherits VerticalLayout {
+component Composer inherits HorizontalLayout {
     in property <bool> pull;
     in property <string> state;
-    spacing: 6px;
-    body := TextEdit {
-        height: 90px;
-        placeholder-text: "Leave a comment (Markdown)";
-    }
-
-    HorizontalLayout {
-        spacing: 8px;
+    spacing: 12px;
+    VerticalLayout {
         alignment: start;
-        Button {
-            text: "Comment";
-            enabled: body.text != "";
-            clicked => {
-                Hub.post-comment(body.text);
-                body.text = "";
-            }
-        }
-
-        if root.pull && root.state == "open": Button {
-            text: "Approve";
-            clicked => {
-                Hub.review("approve", body.text);
-                body.text = "";
-            }
-        }
-        if root.pull && root.state == "open": Button {
-            text: "Request changes";
-            enabled: body.text != "";
-            clicked => {
-                Hub.review("request-changes", body.text);
-                body.text = "";
-            }
-        }
-        if root.state == "open": Button {
-            text: root.pull ? "Close pull request" : "Close issue";
-            clicked => {
-                Hub.set-state(false);
-            }
-        }
-        if root.state == "closed": Button {
-            text: "Reopen";
-            clicked => {
-                Hub.set-state(true);
-            }
+        Avatar {
+            initial: Hub.account-initial;
+            size: 36px;
         }
     }
 
-    Term {
-        out: Hub.action-out;
+    Rectangle {
+        horizontal-stretch: 1;
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: Theme.border;
+        background: Theme.surface;
+        VerticalLayout {
+            padding: 12px;
+            spacing: 10px;
+            Text {
+                text: "Add a comment";
+                font-weight: 600;
+                font-size: 14px;
+                color: Theme.fg;
+            }
+
+            body := TextEdit {
+                height: 110px;
+                placeholder-text: "Use Markdown to format your comment";
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                if root.state == "open": GhButton {
+                    text: root.pull ? "Close pull request" : "Close issue";
+                    icon: root.pull ? "x" : "check";
+                    kind: "danger";
+                    clicked => {
+                        Hub.set-state(false);
+                    }
+                }
+                if root.state == "closed": GhButton {
+                    text: root.pull ? "Reopen pull request" : "Reopen issue";
+                    clicked => {
+                        Hub.set-state(true);
+                    }
+                }
+                if root.pull && root.state == "open": GhButton {
+                    text: "Request changes";
+                    enabled: body.text != "";
+                    clicked => {
+                        Hub.review("request-changes", body.text);
+                        body.text = "";
+                    }
+                }
+                if root.pull && root.state == "open": GhButton {
+                    text: "Approve";
+                    icon: "check";
+                    clicked => {
+                        Hub.review("approve", body.text);
+                        body.text = "";
+                    }
+                }
+                GhButton {
+                    text: "Comment";
+                    kind: "primary";
+                    enabled: body.text != "";
+                    clicked => {
+                        Hub.post-comment(body.text);
+                        body.text = "";
+                    }
+                }
+            }
+
+            if Hub.action-out.text != "": Term {
+                out: Hub.action-out;
+            }
+        }
     }
 }
 
 // ---------- screens ----------
-
-// A round avatar with an initial (no images are downloaded).
-export component Avatar inherits Rectangle {
-    in property <string> initial;
-    in property <length> size: 32px;
-    width: size;
-    height: size;
-    border-radius: size / 2;
-    background: Theme.accent.with-alpha(0.25);
-    border-width: 1px;
-    border-color: Theme.border;
-    Text {
-        text: root.initial;
-        color: Theme.fg;
-        font-weight: 700;
-        font-size: root.size * 0.45;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-}
 
 // A bordered list with rows separated by lines, like GitHub's dashboard lists.
 component ListFrame inherits Rectangle {
@@ -1175,54 +1741,152 @@ export component NamespaceView inherits VerticalLayout {
     }
 }
 
-export component RepoView inherits VerticalLayout {
-    spacing: 12px;
-    alignment: start;
+// A file or directory row of the Code tab's file box.
+component EntryLine inherits Rectangle {
+    in property <EntryRow> e;
+    in property <bool> first;
+    callback clicked;
+    height: 40px;
+    background: ta.has-hover ? Theme.hover : transparent;
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
 
-    // header
+    if !root.first: Rectangle {
+        y: 0px;
+        height: 1px;
+        background: Theme.border;
+    }
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                kind: e.kind == "dir" || e.kind == "submodule" ? "folder" : e.kind == "up" ? "back" : "file";
+                tint: e.kind == "dir" || e.kind == "submodule" ? (Theme.dark ? #54aeff : #54aeff) : Theme.muted;
+            }
+        }
+
+        Text {
+            width: 240px;
+            text: e.name;
+            vertical-alignment: center;
+            color: Theme.fg;
+            overflow: elide;
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: e.msg;
+            vertical-alignment: center;
+            color: Theme.muted;
+            overflow: elide;
+        }
+
+        Text {
+            text: e.age != "" ? e.age : e.size;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            color: Theme.muted;
+            font-size: 12px;
+        }
+    }
+}
+
+// A line of the About sidebar: icon and text.
+component AboutLine inherits HorizontalLayout {
+    in property <string> icon;
+    in property <string> text;
+    in property <bool> link;
+    callback clicked;
+    spacing: 8px;
+    VerticalLayout {
+        alignment: center;
+        Icon {
+            kind: root.icon;
+        }
+    }
+
+    Text {
+        text: root.text;
+        color: root.link ? Theme.accent : Theme.muted;
+        overflow: elide;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+        TouchArea {
+            mouse-cursor: root.link ? pointer : default;
+            clicked => {
+                root.clicked();
+            }
+        }
+    }
+}
+
+export component RepoView inherits VerticalLayout {
+    spacing: 16px;
+    alignment: start;
+    // Room for the About sidebar (set from the window width, not from this layout's own).
+    in property <bool> wide: true;
+
+    // header: icon, owner / name, visibility, actions
     HorizontalLayout {
         spacing: 8px;
         VerticalLayout {
+            alignment: center;
+            Icon {
+                kind: "repo";
+            }
+        }
+
+        Text {
+            text: Hub.repo.owner + " /";
+            font-size: 20px;
+            color: Theme.fg;
+            vertical-alignment: center;
+        }
+
+        Text {
+            text: Hub.repo.name;
+            font-size: 20px;
+            font-weight: 700;
+            color: Theme.fg;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                height: 22px;
+                width: vis.preferred-width + 16px;
+                border-radius: 11px;
+                border-width: 1px;
+                border-color: Theme.border;
+                vis := Text {
+                    text: Hub.repo.visibility == "public" ? "Public" : Hub.repo.visibility == "private" ? "Private" : Hub.repo.visibility;
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: Theme.muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        Rectangle {
             horizontal-stretch: 1;
-            spacing: 2px;
-            HorizontalLayout {
-                spacing: 8px;
-                Text {
-                    text: Hub.repo.owner + " / " + Hub.repo.name;
-                    font-size: 22px;
-                    font-weight: 700;
-                    overflow: elide;
-                }
-
-                VerticalLayout {
-                    alignment: center;
-                    Badge {
-                        text: Hub.repo.visibility;
-                        key: Hub.repo.visibility == "public" ? "warn" : "muted";
-                    }
-                }
-
-                Rectangle {
-                    horizontal-stretch: 1;
-                }
-            }
-
-            Muted {
-                text: Hub.repo.description != "" ? Hub.repo.description : Hub.repo.group;
-                wrap: no-wrap;
-                overflow: elide;
-            }
-
-            Muted {
-                text: Hub.repo.local ? Hub.repo.path : "Not on this machine";
-                font-size: 11px;
-            }
         }
 
         if Hub.repo.local: VerticalLayout {
             alignment: center;
-            Button {
+            GhButton {
                 text: "Open";
+                icon: "local";
                 clicked => {
                     Hub.open-local(Hub.repo.path);
                 }
@@ -1230,9 +1894,10 @@ export component RepoView inherits VerticalLayout {
         }
         if !Hub.repo.local: VerticalLayout {
             alignment: center;
-            Button {
+            GhButton {
                 text: "Clone";
-                primary: true;
+                icon: "import";
+                kind: "primary";
                 clicked => {
                     Hub.clone-repo(Hub.repo.key);
                 }
@@ -1240,8 +1905,9 @@ export component RepoView inherits VerticalLayout {
         }
         VerticalLayout {
             alignment: center;
-            Button {
+            GhButton {
                 text: "Open in browser";
+                icon: "link";
                 enabled: Hub.repo.url != "";
                 clicked => {
                     Hub.open-url(Hub.repo.url);
@@ -1250,18 +1916,18 @@ export component RepoView inherits VerticalLayout {
         }
     }
 
-    HorizontalLayout {
-        spacing: 4px;
-        alignment: start;
+    TabBar {
         for t in [
-            { id: "code", label: "Code" },
-            { id: "commits", label: "Commits" },
-            { id: "pulls", label: "Pull requests" },
-            { id: "issues", label: "Issues" },
-            { id: "actions", label: "Actions" },
-            { id: "local", label: "Local changes" },
+            { id: "code", label: "Code", icon: "code", count: -1 },
+            { id: "commits", label: "Commits", icon: "commit", count: Hub.commit-count },
+            { id: "pulls", label: "Pull requests", icon: "pull", count: Hub.open-pulls },
+            { id: "issues", label: "Issues", icon: "issue", count: Hub.repo.issues > 0 ? Hub.repo.issues : -1 },
+            { id: "actions", label: "Actions", icon: "play", count: -1 },
+            { id: "local", label: "Local changes", icon: "local", count: -1 },
         ]: Tab {
             text: t.label;
+            icon: t.icon;
+            count: t.count;
             active: Hub.tab == t.id;
             clicked => {
                 Hub.tab = t.id;
@@ -1272,7 +1938,7 @@ export component RepoView inherits VerticalLayout {
 
     if Hub.error != "": Text {
         text: Hub.error;
-        color: #d9483b;
+        color: Theme.closed;
         overflow: elide;
     }
     if Hub.loading: Muted {
@@ -1280,95 +1946,379 @@ export component RepoView inherits VerticalLayout {
     }
 
     // ---- code ----
-    if Hub.tab == "code": VerticalLayout {
-        spacing: 10px;
-        alignment: start;
-        HorizontalLayout {
-            spacing: 8px;
-            ComboBox {
-                width: 220px;
-                model: Hub.branches;
-                current-value <=> Hub.branch;
-                selected(b) => {
-                    Hub.branch-changed(b);
-                }
-            }
+    if Hub.tab == "code": HorizontalLayout {
+        spacing: 24px;
+        alignment: stretch;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 14px;
+            alignment: start;
 
-            Button {
-                text: "Up";
-                width: 70px;
-                enabled: Hub.code-path != "" || Hub.file-name != "";
-                clicked => {
-                    Hub.code-up();
+            // toolbar: branch, branch count, path
+            HorizontalLayout {
+                spacing: 10px;
+                ComboBox {
+                    width: 200px;
+                    model: Hub.branches;
+                    current-value <=> Hub.branch;
+                    selected(b) => {
+                        Hub.branch-changed(b);
+                    }
                 }
-            }
 
-            Text {
-                text: "/" + (Hub.file-name != "" ? Hub.file-name : Hub.code-path);
-                vertical-alignment: center;
-                font-family: "monospace";
-                overflow: elide;
-                horizontal-stretch: 1;
-            }
-        }
-
-        if Hub.file-name == "": Card {
-            if Hub.entries.length == 0 && !Hub.loading: Muted {
-                text: "Empty.";
-            }
-            for e in Hub.entries: Clickable {
-                height: 26px;
-                clicked => {
-                    Hub.open-entry(e.path, e.kind);
-                }
-                HorizontalLayout {
-                    padding-left: 6px;
-                    padding-right: 6px;
-                    spacing: 8px;
-                    Text {
-                        width: 18px;
-                        text: e.kind == "dir" ? "▸" : " ";
-                        vertical-alignment: center;
+                if Hub.branch-count > 0: HorizontalLayout {
+                    spacing: 6px;
+                    VerticalLayout {
+                        alignment: center;
+                        Icon {
+                            kind: "branch";
+                        }
                     }
 
                     Text {
-                        text: e.name;
+                        text: Hub.branch-count + (Hub.branch-count == 1 ? " branch" : " branches");
+                        color: Theme.muted;
                         vertical-alignment: center;
-                        font-weight: e.kind == "dir" ? 700 : 400;
-                        horizontal-stretch: 1;
-                        overflow: elide;
+                    }
+                }
+
+                Text {
+                    text: Hub.code-path == "" && Hub.file-name == "" ? "" : Hub.repo.name + " / " + (Hub.file-name != "" ? Hub.file-name : Hub.code-path);
+                    font-weight: 600;
+                    color: Theme.fg;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+            }
+
+            if Hub.file-name == "" && Hub.code-path == "" && Hub.graph.length > 0: Card {
+                HorizontalLayout {
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        Icon {
+                            kind: "branch";
+                        }
+                    }
+
+                    Text {
+                        text: "Commit graph";
+                        font-weight: 600;
+                        vertical-alignment: center;
                     }
 
                     Muted {
-                        text: e.size;
+                        text: Hub.graph-note;
+                        font-size: 12px;
                         vertical-alignment: center;
-                        font-size: 11px;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                GraphStrip { }
+            }
+
+            // file box: last commit header, then the entries
+            ListFrame {
+                Rectangle {
+                    height: 50px;
+                    background: Theme.subtle;
+                    Rectangle {
+                        y: parent.height - 1px;
+                        height: 1px;
+                        background: Theme.border;
+                    }
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        spacing: 8px;
+                        if Hub.latest.sha != "": VerticalLayout {
+                            alignment: center;
+                            Avatar {
+                                initial: Hub.latest.initial;
+                                size: 24px;
+                            }
+                        }
+                        Text {
+                            text: Hub.latest.author;
+                            font-weight: 600;
+                            color: Theme.fg;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            text: Hub.latest.title;
+                            color: Theme.muted;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+
+                        Text {
+                            text: Hub.latest.short;
+                            font-family: "monospace";
+                            font-size: 12px;
+                            color: Theme.muted;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            text: Hub.latest.date != "" ? "· " + Hub.latest.date : "";
+                            font-size: 12px;
+                            color: Theme.muted;
+                            vertical-alignment: center;
+                        }
+
+                        if Hub.commit-count >= 0: Rectangle {
+                            width: cc.preferred-width + 12px;
+                            cc := HorizontalLayout {
+                                x: 6px;
+                                spacing: 6px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Icon {
+                                        kind: "clock";
+                                    }
+                                }
+
+                                Text {
+                                    text: Hub.commit-count + (Hub.commit-count == 1 ? " Commit" : " Commits");
+                                    font-weight: 600;
+                                    color: Theme.fg;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    Hub.tab = "commits";
+                                    Hub.tab-changed("commits");
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if Hub.file-name == "" && Hub.code-path != "": EntryLine {
+                    first: true;
+                    e: { name: "..", path: "", kind: "up", size: "", msg: "", age: "" };
+                    clicked => {
+                        Hub.code-up();
+                    }
+                }
+                if Hub.file-name == "": VerticalLayout {
+                    for e[i] in Hub.entries: EntryLine {
+                        e: e;
+                        first: i == 0 && Hub.code-path == "";
+                        clicked => {
+                            Hub.open-entry(e.path, e.kind);
+                        }
+                    }
+                }
+                if Hub.file-name == "" && Hub.entries.length == 0 && !Hub.loading: Rectangle {
+                    height: 56px;
+                    Text {
+                        text: "This directory is empty.";
+                        color: Theme.muted;
+                    }
+                }
+                if Hub.file-name != "": VerticalLayout {
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-bottom: 6px;
+                        spacing: 8px;
+                        GhButton {
+                            text: "Back";
+                            icon: "back";
+                            compact: true;
+                            clicked => {
+                                Hub.code-up();
+                            }
+                        }
+
+                        Text {
+                            text: Hub.file-lines.length + " lines";
+                            color: Theme.muted;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    for l in Hub.file-lines: DiffText {
+                        line: l;
+                    }
+                }
+            }
+
+            // README
+            if Hub.file-name == "" && Hub.readme.length > 0: ListFrame {
+                Rectangle {
+                    height: 44px;
+                    Rectangle {
+                        y: parent.height - 1px;
+                        height: 1px;
+                        background: Theme.border;
+                    }
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        alignment: start;
+                        Rectangle {
+                            width: rl.preferred-width + 8px;
+                            rl := HorizontalLayout {
+                                spacing: 8px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Icon {
+                                        kind: "book";
+                                        tint: Theme.fg;
+                                    }
+                                }
+
+                                Text {
+                                    text: Hub.readme-name != "" ? Hub.readme-name : "README";
+                                    font-weight: 600;
+                                    color: Theme.fg;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            Rectangle {
+                                y: parent.height - 2px;
+                                height: 2px;
+                                background: #fd8c73;
+                            }
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    padding: 24px;
+                    padding-top: 16px;
+                    Markdown {
+                        lines: Hub.readme;
                     }
                 }
             }
         }
-        if Hub.file-name != "": Card {
+
+        // About sidebar
+        if root.wide: VerticalLayout {
+            width: 280px;
+            spacing: 14px;
+            alignment: start;
             Text {
-                text: Hub.file-name;
-                font-weight: 700;
-                font-family: "monospace";
+                text: "About";
+                font-size: 16px;
+                font-weight: 600;
+                color: Theme.fg;
+            }
+
+            Text {
+                text: Hub.repo.description != "" ? Hub.repo.description : "No description provided.";
+                wrap: word-wrap;
+                font-size: 15px;
+                color: Hub.repo.description != "" ? Theme.fg : Theme.muted;
+                font-italic: Hub.repo.description == "";
             }
 
             VerticalLayout {
-                spacing: 0px;
-                for l in Hub.file-lines: DiffText {
-                    line: l;
+                spacing: 10px;
+                if Hub.repo.url != "": AboutLine {
+                    icon: "link";
+                    text: Hub.repo.url;
+                    link: true;
+                    clicked => {
+                        Hub.open-url(Hub.repo.url);
+                    }
+                }
+                if Hub.readme.length > 0: AboutLine {
+                    icon: "book";
+                    text: "Readme";
+                }
+                if Hub.branch-count > 0: AboutLine {
+                    icon: "branch";
+                    text: Hub.branch-count + (Hub.branch-count == 1 ? " branch" : " branches");
+                }
+                if Hub.commit-count >= 0: AboutLine {
+                    icon: "commit";
+                    text: Hub.commit-count + " commits";
+                }
+                if Hub.open-pulls >= 0: AboutLine {
+                    icon: "pull";
+                    text: Hub.open-pulls + " open pull requests";
+                }
+                AboutLine {
+                    icon: "issue";
+                    text: Hub.repo.issues + " open issues";
+                }
+                AboutLine {
+                    icon: Hub.repo.local ? "local" : "import";
+                    text: Hub.repo.local ? "On this machine" : "Not on this machine";
+                }
+                if Hub.repo.local: Text {
+                    text: Hub.repo.path;
+                    font-size: 11px;
+                    color: Theme.muted;
+                    overflow: elide;
                 }
             }
-        }
-        if Hub.file-name == "" && Hub.readme.length > 0: Card {
-            Muted {
-                text: Hub.readme-name;
-                font-size: 11px;
-            }
 
-            Markdown {
-                lines: Hub.readme;
+            if Hub.languages.length > 0: Rectangle {
+                height: 1px;
+                background: Theme.border;
+            }
+            if Hub.languages.length > 0: VerticalLayout {
+                spacing: 10px;
+                Text {
+                    text: "Languages";
+                    font-size: 16px;
+                    font-weight: 600;
+                    color: Theme.fg;
+                }
+
+                Rectangle {
+                    height: 8px;
+                    border-radius: 4px;
+                    clip: true;
+                    HorizontalLayout {
+                        spacing: 2px;
+                        for l in Hub.languages: Rectangle {
+                            horizontal-stretch: l.pct;
+                            min-width: 2px;
+                            background: l.color;
+                        }
+                    }
+                }
+
+                for l in Hub.languages: HorizontalLayout {
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 8px;
+                            height: 8px;
+                            border-radius: 4px;
+                            background: l.color;
+                        }
+                    }
+
+                    Text {
+                        text: l.name;
+                        font-weight: 600;
+                        color: Theme.fg;
+                    }
+
+                    Text {
+                        text: round(l.pct * 10) / 10 + "%";
+                        color: Theme.muted;
+                    }
+                }
             }
         }
     }
@@ -1390,9 +2340,10 @@ export component RepoView inherits VerticalLayout {
             }
         }
 
-        Card {
-            for c in Hub.commits: CommitLine {
+        ListFrame {
+            for c[i] in Hub.commits: CommitLine {
                 c: c;
+                first: i == 0;
                 clicked => {
                     Hub.open-commit(c.sha);
                 }
@@ -1432,25 +2383,13 @@ export component RepoView inherits VerticalLayout {
 
     // ---- pull requests ----
     if Hub.tab == "pulls" && !Hub.pr-open && !Hub.new-pr-form: VerticalLayout {
-        spacing: 10px;
+        spacing: 14px;
         alignment: start;
         HorizontalLayout {
-            spacing: 4px;
-            alignment: start;
-            for s in ["open", "closed", "all"]: Tab {
-                text: s;
-                active: Hub.pr-state == s;
-                clicked => {
-                    Hub.pr-state = s;
-                    Hub.pr-filter(s);
-                }
-            }
-            Rectangle {
-                width: 16px;
-            }
-
-            Button {
+            alignment: end;
+            GhButton {
                 text: "New pull request";
+                kind: "primary";
                 clicked => {
                     Hub.new-pr-head = "";
                     Hub.new-pr-form = true;
@@ -1458,185 +2397,504 @@ export component RepoView inherits VerticalLayout {
             }
         }
 
-        Card {
-            if Hub.pulls.length == 0 && !Hub.loading: Muted {
-                text: "No pull requests.";
+        ListFrame {
+            StateFilter {
+                current: Hub.pr-state;
+                pull: true;
+                picked(s) => {
+                    Hub.pr-state = s;
+                    Hub.pr-filter(s);
+                }
             }
-            for p in Hub.pulls: ItemLine {
+
+            if Hub.pulls.length == 0 && !Hub.loading: Rectangle {
+                height: 120px;
+                Text {
+                    text: "There aren't any " + (Hub.pr-state == "all" ? "" : Hub.pr-state + " ") + "pull requests.";
+                    color: Theme.muted;
+                    font-size: 15px;
+                }
+            }
+            for p[i] in Hub.pulls: ItemLine {
                 it: p;
+                pull: true;
+                first: i == 0;
                 clicked => {
                     Hub.open-pr(p.number);
                 }
             }
         }
     }
-    if Hub.tab == "pulls" && Hub.new-pr-form: Card {
+    if Hub.tab == "pulls" && Hub.new-pr-form: VerticalLayout {
+        spacing: 14px;
+        alignment: start;
         Text {
-            text: "New pull request";
-            font-weight: 700;
+            text: "Open a pull request";
+            font-size: 22px;
+            color: Theme.fg;
         }
 
-        HorizontalLayout {
-            spacing: 8px;
-            Muted {
-                text: "From";
-                vertical-alignment: center;
-            }
-
-            head := ComboBox {
-                model: Hub.branches;
-                current-value: Hub.new-pr-head != "" ? Hub.new-pr-head : Hub.branches.length > 1 ? Hub.branches[1] : "";
-            }
-
-            Muted {
-                text: "into";
-                vertical-alignment: center;
-            }
-
-            base := ComboBox {
-                model: Hub.branches;
-                current-value: Hub.repo.default-branch;
-            }
-        }
-
-        title := LineEdit {
-            placeholder-text: "Title";
-        }
-
-        body := TextEdit {
-            height: 120px;
-            placeholder-text: "Description (Markdown)";
-        }
-
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: start;
-            Button {
-                text: "Create pull request";
-                primary: true;
-                enabled: title.text != "" && head.current-value != base.current-value;
-                clicked => {
-                    Hub.create-pr(head.current-value, base.current-value, title.text, body.text);
+        ListFrame {
+            HorizontalLayout {
+                padding: 12px;
+                spacing: 8px;
+                alignment: start;
+                VerticalLayout {
+                    alignment: center;
+                    Icon {
+                        kind: "pull";
+                    }
                 }
-            }
 
-            Button {
-                text: "Cancel";
-                clicked => {
-                    Hub.new-pr-form = false;
+                Muted {
+                    text: "base:";
+                    vertical-alignment: center;
+                }
+
+                base := ComboBox {
+                    width: 200px;
+                    model: Hub.branches;
+                    current-value: Hub.repo.default-branch;
+                }
+
+                Muted {
+                    text: "←  compare:";
+                    vertical-alignment: center;
+                }
+
+                head := ComboBox {
+                    width: 200px;
+                    model: Hub.branches;
+                    current-value: Hub.new-pr-head != "" ? Hub.new-pr-head : Hub.branches.length > 1 ? Hub.branches[1] : "";
                 }
             }
         }
 
-        Term {
-            out: Hub.action-out;
+        HorizontalLayout {
+            spacing: 12px;
+            VerticalLayout {
+                alignment: start;
+                Avatar {
+                    initial: Hub.account-initial;
+                    size: 36px;
+                }
+            }
+
+            ListFrame {
+                horizontal-stretch: 1;
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 10px;
+                    title := LineEdit {
+                        placeholder-text: "Title";
+                    }
+
+                    body := TextEdit {
+                        height: 160px;
+                        placeholder-text: "Add a description (Markdown)";
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        GhButton {
+                            text: "Cancel";
+                            clicked => {
+                                Hub.new-pr-form = false;
+                            }
+                        }
+
+                        GhButton {
+                            text: "Create pull request";
+                            kind: "primary";
+                            enabled: title.text != "" && head.current-value != base.current-value;
+                            clicked => {
+                                Hub.create-pr(head.current-value, base.current-value, title.text, body.text);
+                            }
+                        }
+                    }
+
+                    if Hub.action-out.text != "": Term {
+                        out: Hub.action-out;
+                    }
+                }
+            }
         }
     }
     if Hub.tab == "pulls" && Hub.pr-open: VerticalLayout {
-        spacing: 10px;
+        spacing: 14px;
         alignment: start;
         HorizontalLayout {
-            spacing: 8px;
+            spacing: 6px;
             alignment: start;
-            Button {
-                text: "Back";
-                clicked => {
-                    Hub.close-pr();
-                }
-            }
+            Rectangle {
+                width: bl.preferred-width;
+                bl := HorizontalLayout {
+                    spacing: 4px;
+                    VerticalLayout {
+                        alignment: center;
+                        Icon {
+                            kind: "back";
+                            tint: Theme.accent;
+                        }
+                    }
 
-            Button {
-                text: "Open in browser";
-                clicked => {
-                    Hub.open-url(Hub.pr.url);
+                    Text {
+                        text: "Pull requests";
+                        color: Theme.accent;
+                        vertical-alignment: center;
+                    }
+                }
+
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        Hub.close-pr();
+                    }
                 }
             }
         }
 
+        // title and state line
         HorizontalLayout {
-            spacing: 8px;
-            StateBadge {
-                state: Hub.pr.state;
+            spacing: 10px;
+            Text {
+                text: Hub.pr.title;
+                font-size: 26px;
+                color: Theme.fg;
+                overflow: elide;
             }
 
             Text {
-                text: "#" + Hub.pr.number + "  " + Hub.pr.title;
-                font-size: 18px;
-                font-weight: 700;
-                overflow: elide;
+                text: "#" + Hub.pr.number;
+                font-size: 26px;
+                color: Theme.muted;
+            }
+
+            Rectangle {
                 horizontal-stretch: 1;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                GhButton {
+                    text: "Open in browser";
+                    icon: "link";
+                    clicked => {
+                        Hub.open-url(Hub.pr.url);
+                    }
+                }
             }
         }
 
-        Muted {
-            text: Hub.pr.author + " wants to merge " + Hub.pr-branches + " · " + Hub.pr.updated;
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            StatePill {
+                state: Hub.pr.state;
+                pull: true;
+                draft: Hub.pr-info.draft;
+            }
+
+            Rectangle {
+                width: 4px;
+            }
+
+            Text {
+                text: Hub.pr.author;
+                font-weight: 600;
+                color: Theme.fg;
+                vertical-alignment: center;
+            }
+
+            Text {
+                text: (Hub.pr.state == "merged" ? "merged " : "wants to merge ") + (Hub.pr-info.commits >= 0 ? Hub.pr-info.commits + (Hub.pr-info.commits == 1 ? " commit" : " commits") + " " : "") + "into";
+                color: Theme.muted;
+                vertical-alignment: center;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                BranchPill {
+                    text: Hub.pr-info.base;
+                }
+            }
+
+            Text {
+                text: "from";
+                color: Theme.muted;
+                vertical-alignment: center;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                BranchPill {
+                    text: Hub.pr-info.head;
+                }
+            }
         }
 
         HorizontalLayout {
-            spacing: 4px;
-            alignment: start;
-            for t in [
-                { id: "conversation", label: "Conversation" },
-                { id: "files", label: "Files changed" },
-                { id: "commits", label: "Commits" },
-                { id: "checks", label: "Checks" },
-            ]: Tab {
-                text: t.label;
-                active: Hub.pr-tab == t.id;
-                clicked => {
-                    Hub.pr-tab = t.id;
-                    Hub.pr-tab-changed(t.id);
+            TabBar {
+                horizontal-stretch: 1;
+                for t in [
+                    { id: "conversation", label: "Conversation", icon: "comment", count: Hub.pr-info.comments },
+                    { id: "commits", label: "Commits", icon: "commit", count: Hub.pr-info.commits },
+                    { id: "checks", label: "Checks", icon: "check", count: Hub.pr-info.checks },
+                    { id: "files", label: "Files changed", icon: "file", count: Hub.pr-info.files },
+                ]: Tab {
+                    text: t.label;
+                    icon: t.icon;
+                    count: t.count;
+                    active: Hub.pr-tab == t.id;
+                    clicked => {
+                        Hub.pr-tab = t.id;
+                        Hub.pr-tab-changed(t.id);
+                    }
+                }
+            }
+
+            if Hub.pr-info.files > 0: HorizontalLayout {
+                spacing: 6px;
+                padding-left: 12px;
+                Text {
+                    text: "+" + Hub.pr-info.additions;
+                    color: Theme.open;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: "−" + Hub.pr-info.deletions;
+                    color: Theme.closed;
+                    font-weight: 600;
+                    vertical-alignment: center;
                 }
             }
         }
 
         if Hub.pr-tab == "conversation": VerticalLayout {
-            spacing: 10px;
+            spacing: 16px;
             alignment: start;
-            Card {
-                if Hub.pr-body.length == 0: Muted {
-                    text: "No description.";
-                }
-                Markdown {
-                    lines: Hub.pr-body;
-                }
+            CommentBox {
+                initial: Hub.pr-info.initial;
+                author: Hub.pr.author;
+                date: Hub.pr-info.created;
+                lines: Hub.pr-body;
+                highlight: true;
             }
 
             Posts {
                 posts: Hub.pr-posts;
             }
 
-            if Hub.pr.state == "open": Card {
-                Text {
-                    text: "Merge";
-                    font-weight: 700;
-                }
-
-                Muted {
-                    text: Hub.pr.meta;
-                }
-
-                HorizontalLayout {
-                    spacing: 8px;
+            // merge box
+            if Hub.pr.state == "open": HorizontalLayout {
+                spacing: 12px;
+                VerticalLayout {
                     alignment: start;
-                    Button {
-                        text: "Merge commit";
-                        clicked => {
-                            Hub.merge("merge");
+                    padding-top: 6px;
+                    StatusMark {
+                        state: Hub.pr-info.mergeable == "no" || Hub.pr-info.checks-failed > 0 ? "bad" : Hub.pr-info.mergeable == "yes" && Hub.pr-info.checks-pending == 0 ? "ok" : "pending";
+                        size: 36px;
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: Hub.pr-info.mergeable == "no" || Hub.pr-info.checks-failed > 0 ? Theme.closed : Hub.pr-info.mergeable == "yes" ? Theme.open : Theme.border;
+                    background: Theme.surface;
+                    clip: true;
+                    VerticalLayout {
+                        // checks
+                        Rectangle {
+                            height: ck.preferred-height;
+                            background: cta.has-hover ? Theme.hover : transparent;
+                            cta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    Hub.pr-tab = "checks";
+                                    Hub.pr-tab-changed("checks");
+                                }
+                            }
+
+                            ck := HorizontalLayout {
+                                padding: 16px;
+                                spacing: 14px;
+                                StatusMark {
+                                    state: Hub.pr-info.checks == 0 ? "neutral" : Hub.pr-info.checks-failed > 0 ? "bad" : Hub.pr-info.checks-pending > 0 ? "pending" : "ok";
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    alignment: center;
+                                    Text {
+                                        text: Hub.pr-info.checks == 0 ? "No checks reported" : Hub.pr-info.checks-failed > 0 ? "Some checks were not successful" : Hub.pr-info.checks-pending > 0 ? "Some checks haven't completed yet" : "All checks have passed";
+                                        font-weight: 600;
+                                        font-size: 15px;
+                                        color: Theme.fg;
+                                    }
+
+                                    Text {
+                                        text: Hub.pr-info.checks == 0 ? "The forge reports no checks for the head commit." : Hub.pr-info.checks-ok + " successful" + (Hub.pr-info.checks-failed > 0 ? ", " + Hub.pr-info.checks-failed + " failing" : "") + (Hub.pr-info.checks-pending > 0 ? ", " + Hub.pr-info.checks-pending + " in progress" : "") + (Hub.pr-info.checks == 1 ? " check" : " checks");
+                                        color: Theme.muted;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    Text {
+                                        text: "›";
+                                        font-size: 18px;
+                                        color: Theme.muted;
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            height: 1px;
+                            background: Theme.border;
+                        }
+
+                        // conflicts
+                        HorizontalLayout {
+                            padding: 16px;
+                            spacing: 14px;
+                            StatusMark {
+                                state: Hub.pr-info.mergeable == "yes" ? "ok" : Hub.pr-info.mergeable == "no" ? "bad" : "pending";
+                            }
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                alignment: center;
+                                Text {
+                                    text: Hub.pr-info.mergeable == "yes" ? "No conflicts with base branch" : Hub.pr-info.mergeable == "no" ? "This branch cannot be merged automatically" : "Checking for the ability to merge automatically…";
+                                    font-weight: 600;
+                                    font-size: 15px;
+                                    color: Theme.fg;
+                                }
+
+                                Text {
+                                    text: Hub.pr-info.mergeable == "yes" ? "Merging can be performed automatically." : Hub.pr-info.mergeable == "no" ? "It has conflicts, or a branch rule is not met. Resolve them on the forge or locally." : "The forge has not computed this yet. Reopen the pull request in a moment.";
+                                    color: Theme.muted;
+                                }
+                            }
+                        }
+
+                        if Hub.pr-info.draft: Rectangle {
+                            height: 1px;
+                            background: Theme.border;
+                        }
+                        if Hub.pr-info.draft: HorizontalLayout {
+                            padding: 16px;
+                            spacing: 14px;
+                            StatusMark {
+                                state: "neutral";
+                            }
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                alignment: center;
+                                Text {
+                                    text: "This pull request is still a work in progress";
+                                    font-weight: 600;
+                                    font-size: 15px;
+                                    color: Theme.fg;
+                                }
+
+                                Text {
+                                    text: "Draft pull requests cannot be merged until they are marked ready for review.";
+                                    color: Theme.muted;
+                                }
+                            }
+                        }
+
+                        // merge action
+                        Rectangle {
+                            height: 1px;
+                            background: Theme.border;
+                        }
+                        Rectangle {
+                            background: Theme.subtle;
+                            height: act.preferred-height;
+                            act := HorizontalLayout {
+                                padding: 16px;
+                                spacing: 10px;
+                                alignment: start;
+                                if !Hub.merge-confirm: GhButton {
+                                    text: ["Merge pull request", "Squash and merge", "Rebase and merge"][Hub.merge-method];
+                                    kind: "primary";
+                                    enabled: !Hub.pr-info.draft && Hub.pr-info.mergeable != "no";
+                                    clicked => {
+                                        Hub.merge-confirm = true;
+                                    }
+                                }
+                                if !Hub.merge-confirm: ComboBox {
+                                    width: 210px;
+                                    model: ["Create a merge commit", "Squash and merge", "Rebase and merge"];
+                                    current-index <=> Hub.merge-method;
+                                }
+                                if !Hub.merge-confirm: Text {
+                                    text: Hub.pr-info.draft ? "Mark it ready for review on the forge first." : "";
+                                    color: Theme.muted;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                }
+                                if Hub.merge-confirm: Text {
+                                    text: ["Merge", "Squash and merge", "Rebase and merge"][Hub.merge-method] + " " + Hub.pr-info.head + " into " + Hub.pr-info.base + "?";
+                                    color: Theme.fg;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                                if Hub.merge-confirm: GhButton {
+                                    text: "Confirm merge";
+                                    kind: "primary";
+                                    clicked => {
+                                        Hub.merge-confirm = false;
+                                        Hub.merge(["merge", "squash", "rebase"][Hub.merge-method]);
+                                    }
+                                }
+                                if Hub.merge-confirm: GhButton {
+                                    text: "Cancel";
+                                    clicked => {
+                                        Hub.merge-confirm = false;
+                                    }
+                                }
+                            }
                         }
                     }
+                }
+            }
+            if Hub.pr.state == "merged": HorizontalLayout {
+                spacing: 12px;
+                StatusMark {
+                    state: "neutral";
+                    size: 36px;
+                    background: Theme.merged;
+                }
 
-                    Button {
-                        text: "Squash and merge";
-                        clicked => {
-                            Hub.merge("squash");
+                ListFrame {
+                    horizontal-stretch: 1;
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 2px;
+                        Text {
+                            text: "Pull request successfully merged and closed";
+                            font-weight: 600;
+                            font-size: 15px;
+                            color: Theme.fg;
                         }
-                    }
 
-                    Button {
-                        text: "Rebase and merge";
-                        clicked => {
-                            Hub.merge("rebase");
+                        Text {
+                            text: "The " + Hub.pr-info.head + " branch was merged into " + Hub.pr-info.base + ".";
+                            color: Theme.muted;
                         }
                     }
                 }
@@ -1649,25 +2907,53 @@ export component RepoView inherits VerticalLayout {
         if Hub.pr-tab == "files": Diffs {
             files: Hub.pr-files;
         }
-        if Hub.pr-tab == "commits": Card {
-            for c in Hub.pr-commits: CommitLine {
+        if Hub.pr-tab == "commits": ListFrame {
+            for c[i] in Hub.pr-commits: CommitLine {
                 c: c;
+                first: i == 0;
             }
         }
-        if Hub.pr-tab == "checks": Card {
-            if Hub.pr-checks.length == 0: Muted {
-                text: "No checks reported for the head commit.";
-            }
-            for c in Hub.pr-checks: HorizontalLayout {
-                spacing: 8px;
-                StateBadge {
-                    state: c.state;
-                }
-
+        if Hub.pr-tab == "checks": ListFrame {
+            if Hub.pr-checks.length == 0: Rectangle {
+                height: 80px;
                 Text {
-                    text: c.name;
-                    vertical-alignment: center;
-                    overflow: elide;
+                    text: "No checks reported for the head commit.";
+                    color: Theme.muted;
+                }
+            }
+            for c[i] in Hub.pr-checks: Rectangle {
+                height: 48px;
+                if i > 0: Rectangle {
+                    y: 0px;
+                    height: 1px;
+                    background: Theme.border;
+                }
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    spacing: 12px;
+                    VerticalLayout {
+                        alignment: center;
+                        StatusMark {
+                            size: 22px;
+                            state: c.state == "success" ? "ok" : c.state == "failure" || c.state == "error" || c.state == "cancelled" ? "bad" : c.state == "neutral" || c.state == "skipped" ? "neutral" : "pending";
+                        }
+                    }
+
+                    Text {
+                        text: c.name;
+                        color: Theme.fg;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+
+                    Text {
+                        text: c.state;
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                    }
                 }
             }
         }
@@ -1675,129 +2961,203 @@ export component RepoView inherits VerticalLayout {
 
     // ---- issues ----
     if Hub.tab == "issues" && !Hub.issue-open && !Hub.new-issue-form: VerticalLayout {
-        spacing: 10px;
+        spacing: 14px;
         alignment: start;
         HorizontalLayout {
-            spacing: 4px;
-            alignment: start;
-            for s in ["open", "closed", "all"]: Tab {
-                text: s;
-                active: Hub.issue-state == s;
-                clicked => {
-                    Hub.issue-state = s;
-                    Hub.issue-filter(s);
-                }
-            }
-            Rectangle {
-                width: 16px;
-            }
-
-            Button {
+            alignment: end;
+            GhButton {
                 text: "New issue";
+                kind: "primary";
                 clicked => {
                     Hub.new-issue-form = true;
                 }
             }
         }
 
-        Card {
-            if Hub.issues.length == 0 && !Hub.loading: Muted {
-                text: "No issues.";
+        ListFrame {
+            StateFilter {
+                current: Hub.issue-state;
+                pull: false;
+                picked(s) => {
+                    Hub.issue-state = s;
+                    Hub.issue-filter(s);
+                }
             }
-            for i in Hub.issues: ItemLine {
+
+            if Hub.issues.length == 0 && !Hub.loading: Rectangle {
+                height: 120px;
+                Text {
+                    text: "There aren't any " + (Hub.issue-state == "all" ? "" : Hub.issue-state + " ") + "issues.";
+                    color: Theme.muted;
+                    font-size: 15px;
+                }
+            }
+            for i[k] in Hub.issues: ItemLine {
                 it: i;
+                pull: false;
+                first: k == 0;
                 clicked => {
                     Hub.open-issue(i.number);
                 }
             }
         }
     }
-    if Hub.tab == "issues" && Hub.new-issue-form: Card {
-        Text {
-            text: "New issue";
-            font-weight: 700;
-        }
-
-        ititle := LineEdit {
-            placeholder-text: "Title";
-        }
-
-        ibody := TextEdit {
-            height: 120px;
-            placeholder-text: "Description (Markdown)";
-        }
-
-        HorizontalLayout {
-            spacing: 8px;
+    if Hub.tab == "issues" && Hub.new-issue-form: HorizontalLayout {
+        spacing: 12px;
+        VerticalLayout {
             alignment: start;
-            Button {
-                text: "Create issue";
-                primary: true;
-                enabled: ititle.text != "";
-                clicked => {
-                    Hub.create-issue(ititle.text, ibody.text);
-                }
-            }
-
-            Button {
-                text: "Cancel";
-                clicked => {
-                    Hub.new-issue-form = false;
-                }
+            Avatar {
+                initial: Hub.account-initial;
+                size: 36px;
             }
         }
 
-        Term {
-            out: Hub.action-out;
+        ListFrame {
+            horizontal-stretch: 1;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 10px;
+                Text {
+                    text: "New issue";
+                    font-weight: 600;
+                    font-size: 15px;
+                    color: Theme.fg;
+                }
+
+                ititle := LineEdit {
+                    placeholder-text: "Title";
+                }
+
+                ibody := TextEdit {
+                    height: 160px;
+                    placeholder-text: "Add a description (Markdown)";
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    GhButton {
+                        text: "Cancel";
+                        clicked => {
+                            Hub.new-issue-form = false;
+                        }
+                    }
+
+                    GhButton {
+                        text: "Submit new issue";
+                        kind: "primary";
+                        enabled: ititle.text != "";
+                        clicked => {
+                            Hub.create-issue(ititle.text, ibody.text);
+                        }
+                    }
+                }
+
+                if Hub.action-out.text != "": Term {
+                    out: Hub.action-out;
+                }
+            }
         }
     }
     if Hub.tab == "issues" && Hub.issue-open: VerticalLayout {
-        spacing: 10px;
+        spacing: 14px;
         alignment: start;
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: start;
-            Button {
-                text: "Back";
+        Rectangle {
+            width: ib.preferred-width;
+            ib := HorizontalLayout {
+                spacing: 4px;
+                VerticalLayout {
+                    alignment: center;
+                    Icon {
+                        kind: "back";
+                        tint: Theme.accent;
+                    }
+                }
+
+                Text {
+                    text: "Issues";
+                    color: Theme.accent;
+                    vertical-alignment: center;
+                }
+            }
+
+            TouchArea {
+                mouse-cursor: pointer;
                 clicked => {
                     Hub.close-issue();
                 }
             }
+        }
 
-            Button {
-                text: "Open in browser";
-                clicked => {
-                    Hub.open-url(Hub.issue.url);
+        HorizontalLayout {
+            spacing: 10px;
+            Text {
+                text: Hub.issue.title;
+                font-size: 26px;
+                color: Theme.fg;
+                overflow: elide;
+            }
+
+            Text {
+                text: "#" + Hub.issue.number;
+                font-size: 26px;
+                color: Theme.muted;
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                GhButton {
+                    text: "Open in browser";
+                    icon: "link";
+                    clicked => {
+                        Hub.open-url(Hub.issue.url);
+                    }
                 }
             }
         }
 
         HorizontalLayout {
-            spacing: 8px;
-            StateBadge {
+            spacing: 6px;
+            alignment: start;
+            StatePill {
                 state: Hub.issue.state;
+                pull: false;
+            }
+
+            Rectangle {
+                width: 4px;
             }
 
             Text {
-                text: "#" + Hub.issue.number + "  " + Hub.issue.title;
-                font-size: 18px;
-                font-weight: 700;
+                text: Hub.issue.author;
+                font-weight: 600;
+                color: Theme.fg;
+                vertical-alignment: center;
+            }
+
+            Text {
+                text: "opened this issue " + Hub.issue-created + " · updated " + Hub.issue.updated + (Hub.issue.meta != "" ? " · " + Hub.issue.meta : "");
+                color: Theme.muted;
+                vertical-alignment: center;
                 overflow: elide;
-                horizontal-stretch: 1;
             }
         }
 
-        Muted {
-            text: Hub.issue.author + " · " + Hub.issue.updated + (Hub.issue.meta != "" ? " · " + Hub.issue.meta : "");
+        Rectangle {
+            height: 1px;
+            background: Theme.border;
         }
 
-        Card {
-            if Hub.issue-body.length == 0: Muted {
-                text: "No description.";
-            }
-            Markdown {
-                lines: Hub.issue-body;
-            }
+        CommentBox {
+            initial: Hub.issue-initial;
+            author: Hub.issue.author;
+            date: Hub.issue-created;
+            lines: Hub.issue-body;
+            highlight: true;
         }
 
         Posts {
