@@ -1,22 +1,27 @@
-name: ci
+name: CI
+
 on:
-  pull_request:
-    branches: [development, main]
   push:
-    branches: [development, main]
+  pull_request:
+
 jobs:
-  check:
+  ci:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Shell syntax
         run: for f in spikes/*.sh; do bash -n "$f"; done
-      - name: System libraries for the GUI (Slint needs fontconfig headers)
-        if: hashFiles('Cargo.toml') != ''
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libfontconfig-dev
-      - name: Rust (once a Cargo workspace exists)
-        if: hashFiles('Cargo.toml') != ''
-        run: |
-          cargo fmt --check
-          cargo clippy -- -D warnings
-          cargo test
+      - name: System libraries (Slint needs fontconfig headers)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq pkg-config libdbus-1-dev libfontconfig1-dev libxkbcommon-dev libwayland-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --check
+      - name: Lint
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test
+        run: cargo test
+      - name: Build (release, as packaged)
+        run: cargo build --release --workspace

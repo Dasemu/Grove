@@ -2059,7 +2059,7 @@ dependencies = [
 
 [[package]]
 name = "grove"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "age",
  "anyhow",
@@ -2073,7 +2073,7 @@ dependencies = [
 
 [[package]]
 name = "grove-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "toml 1.2.1+spec-1.1.0",
@@ -2081,7 +2081,7 @@ dependencies = [
 
 [[package]]
 name = "grove-daemon"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "grove-core",
@@ -2093,7 +2093,7 @@ dependencies = [
 
 [[package]]
 name = "grove-gui"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "grove-core",
@@ -2109,7 +2109,7 @@ dependencies = [
 
 [[package]]
 name = "grove-providers"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "grove-core",
