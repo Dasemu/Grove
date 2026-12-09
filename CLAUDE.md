@@ -32,10 +32,37 @@ user's branch or index.
 - The daemon manages only bare-layout repos at `root/<group>/<repo>` and pushes WIP snapshots only to private repos by default (`sync.snapshots`, per-group override); see `docs/phase6.md`.
 
 ## Workflow quirks
-- Remote: public GitHub `Dasemu/Grove` over SSH, CLI `gh`; PRs target `development` there.
+- Remote: public GitHub `Dasemu/Grove` over SSH, CLI `gh`; PRs target `development` there (see Git workflow).
   A self-hosted Gitea keeps a read-only pull mirror of it (never push to the mirror).
 - In zsh, aliases like `g`/`gg` shadow shell functions; use unusual function names in scripts.
 - Throwaway repos created on the real Gitea for tests must be deleted afterwards.
+
+## Git workflow
+
+```
+feat/* ─┐
+fix/*  ─┴─► development ──(release PR)──► main
+                            hotfix/* ───► main
+```
+
+- `main` holds released code; `development` is the integration branch and the default branch.
+  Both are protected: no deletion, no force push, no direct commits. Changes land only through
+  PRs with green CI.
+- New work: branch from `development` as `feat/<topic>` or `fix/<topic>` and open the PR against
+  `development`. This also applies to Claude Code worktrees and cloud sessions: never use
+  `claude/*` or other prefixes, and never target `main` from a feature branch.
+- Urgent production fix: branch from `main` as `hotfix/<topic>` and open the PR against `main`.
+  CI merges `main` back into `development` afterwards.
+- Release: PR from `development` to `main`, merged with a merge commit (no squash or rebase).
+- Head branches are deleted automatically after the merge.
+- CI (`.github/workflows/ci.yml`, job `ci`) runs lint, tests and build on every push to every
+  branch and on every PR. It must pass before merging.
+- Versioning is automatic (`.github/workflows/version.yml`), `X.Y.Z` starting at `1.0.0`:
+  a merge into `development` bumps Z; `development` → `main` bumps Y and resets Z; `hotfix/*` →
+  `main` bumps Z. Every bump on `main` is tagged `vX.Y.Z`. X is only bumped by hand, in a PR that
+  edits the files listed in `.github/version-files`. Never change the version otherwise, and leave
+  `version-bot` commits alone.
+- Packages: `.github/workflows/release.yml` builds the `.deb` (`cargo deb -p grove`) and a Linux x86_64 tarball (CLI, daemon, GUI) on every `vX.Y.Z` tag (every merge into `main`) and attaches them to the release.
 
 ## Deployment
 Native Linux app (systemd user service). Never Docker for deployment.

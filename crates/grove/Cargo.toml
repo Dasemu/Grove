@@ -8,9 +8,9 @@ version.workspace = true
 age = "0.12.1"
 anyhow = "1.0.104"
 clap = { version = "4.6.7", features = ["derive"] }
-grove-core = { version = "0.1.0", path = "../grove-core" }
-grove-daemon = { version = "0.1.0", path = "../grove-daemon" }
-grove-providers = { version = "0.1.0", path = "../grove-providers" }
+grove-core = { path = "../grove-core" }
+grove-daemon = { path = "../grove-daemon" }
+grove-providers = { path = "../grove-providers" }
 serde_json = "1.0.154"
 toml = "1.2.1"
 

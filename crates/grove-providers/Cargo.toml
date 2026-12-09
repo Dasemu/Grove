@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 anyhow = "1.0.104"
-grove-core = { version = "0.1.0", path = "../grove-core" }
+grove-core = { path = "../grove-core" }
 keyring = "4.2.0"
 toml = "1.2.1"
 serde = { version = "1.0.229", features = ["derive"] }
