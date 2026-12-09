@@ -111,3 +111,38 @@ fn add_then_sync_then_doctor() {
     assert!(!o.status.success());
     assert!(out(&o).contains("machine.name"), "{}", out(&o));
 }
+
+#[test]
+fn forget_and_unforget_take_unicode_groups_in_nfc_or_nfd() {
+    let base = tmp("unicode");
+    let cfg = base.join("config.toml");
+    fs::write(
+        &cfg,
+        format!(
+            "[machine]\nname=\"desk\"\n[root]\npath=\"{}\"\n[providers.p]\nkind=\"gitea\"\n\
+             [[groups]]\nname=\"Dar\u{ed}o\"\nprimary=\"p\"\n",
+            base.display()
+        ),
+    )
+    .unwrap();
+    for target in ["Dar\u{ed}o/clawdito", "Dari\u{301}o/clawdito"] {
+        let o = gs(&cfg, &base, &["forget", target, "--keep-files"]);
+        assert!(o.status.success(), "forget {target:?}: {}", out(&o));
+        assert!(out(&o).contains("Dar\u{ed}o/clawdito"), "{}", out(&o));
+        let o = gs(&cfg, &base, &["unforget", target]);
+        assert!(o.status.success(), "unforget {target:?}: {}", out(&o));
+        assert!(out(&o).contains("Dar\u{ed}o/clawdito"), "{}", out(&o));
+    }
+    for bad in [
+        "Dar\u{ed}o/..",
+        "Dar\u{ed}o/",
+        "/clawdito",
+        "Dar\u{ed}o/a\nb",
+    ] {
+        let o = gs(&cfg, &base, &["forget", bad, "--keep-files"]);
+        assert!(!o.status.success(), "{bad:?} was accepted");
+        assert!(out(&o).contains("plain names"), "{bad:?}: {}", out(&o));
+    }
+    let o = gs(&cfg, &base, &["forget", "Dario/clawdito", "--keep-files"]);
+    assert!(out(&o).contains("no namespace"), "{}", out(&o));
+}

@@ -457,18 +457,24 @@ fn save_edited(cfg: &Config, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `group/repo` of a configured group, both plain names.
+/// `group/repo` of a configured group, both single directory names (NFC); the group as the
+/// config spells it.
 fn split_target(cfg: &Config, target: &str) -> Result<(String, String)> {
+    use grove_core::config::path_name;
     let (g, r) = target
         .split_once('/')
         .context("expected GROUP/REPO, e.g. work/api")?;
-    if !grove_core::config::is_plain_name(g) || !grove_core::config::is_plain_name(r) {
+    let (Some(g), Some(r)) = (path_name(g), path_name(r)) else {
         bail!("{target:?}: group and repo must be plain names");
-    }
-    if !cfg.groups.iter().any(|x| x.name == g) {
+    };
+    let Some(group) = cfg
+        .groups
+        .iter()
+        .find(|x| path_name(&x.name).is_some_and(|n| n == g))
+    else {
         bail!("no namespace {g:?} in the config");
-    }
-    Ok((g.to_string(), r.to_string()))
+    };
+    Ok((group.name.clone(), r))
 }
 
 /// `grove forget`: checks every worktree is synced (no edits, nothing unpushed), adds the repo to
