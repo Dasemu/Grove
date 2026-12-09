@@ -7,3 +7,4 @@ version.workspace = true
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.2.1"
+unicode-normalization = "0.1.26"

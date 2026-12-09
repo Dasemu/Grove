@@ -537,6 +537,19 @@ pub fn is_plain_name(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+/// A group or repo name as one directory under the root, normalized to NFC (how names are
+/// stored on disk and in the config), so `Darío` typed decomposed still matches. Any letters are
+/// fine; `None` for an empty name, a path separator, a control character or a leading `.`
+/// (`.`, `..`, hidden dirs such as `.bare`).
+pub fn path_name(s: &str) -> Option<String> {
+    use unicode_normalization::UnicodeNormalization;
+    let n: String = s.nfc().collect();
+    let ok = !n.is_empty()
+        && !n.starts_with('.')
+        && !n.chars().any(|c| c == '/' || c == '\\' || c.is_control());
+    ok.then_some(n)
+}
+
 pub fn expand_home(p: &str) -> PathBuf {
     match (p.strip_prefix("~/"), std::env::var_os("HOME")) {
         (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
@@ -586,6 +599,24 @@ name = "grove-config"
         let c = Config::parse("[machine]\nname=\"a\"\n[root]\npath=\"/x\"\n").unwrap();
         assert!(c.groups.is_empty());
         assert_eq!(c.root_path(), PathBuf::from("/x"));
+    }
+
+    #[test]
+    fn path_names_accept_unicode_letters_in_nfc() {
+        let nfc = "Dar\u{ed}o";
+        let nfd = "Dari\u{301}o";
+        assert_eq!(path_name(nfc).as_deref(), Some(nfc));
+        assert_eq!(path_name(nfd).as_deref(), Some(nfc));
+        assert_eq!(path_name("clawdito").as_deref(), Some("clawdito"));
+        assert_eq!(
+            path_name("dariosevilla.es").as_deref(),
+            Some("dariosevilla.es")
+        );
+        for bad in [
+            "", ".", "..", ".bare", "a/b", "a\\b", "a\nb", "a\u{0}b", "a\u{7f}b",
+        ] {
+            assert_eq!(path_name(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
