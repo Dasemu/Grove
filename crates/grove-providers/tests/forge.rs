@@ -253,3 +253,38 @@ fn commits_carry_their_parents() {
         ("Merge x", "Ann")
     );
 }
+
+#[test]
+fn languages_are_shares_largest_first() {
+    let (url, rx) = mock(vec![(200, JSON, r#"{"Shell":25,"Rust":75}"#)]);
+    let c = client(ProviderKind::Github, &url);
+    let v = c.languages("o", "r").unwrap();
+    assert!(rx.recv().unwrap().starts_with("GET /repos/o/r/languages "));
+    assert_eq!(
+        v,
+        vec![("Rust".to_string(), 75.0), ("Shell".to_string(), 25.0)]
+    );
+}
+
+#[test]
+fn github_inbox_asks_for_all_owners_in_one_search() {
+    let item = r#"{"items":[{"repository_url":"https://api.github.com/repos/acme/api","number":9,"title":"t","user":{"login":"x"},"updated_at":"2026-01-01T00:00:00Z"}]}"#;
+    let empty = r#"{"items":[]}"#;
+    let (url, rx) = mock(vec![
+        (200, JSON, empty),
+        (200, JSON, empty),
+        (200, JSON, empty),
+        (200, JSON, item),
+    ]);
+    let c = client(ProviderKind::Github, &url);
+    let v = c
+        .inbox("alice", &["acme".to_string(), "alice".to_string()])
+        .unwrap();
+    let reqs: Vec<String> = (0..4).map(|_| rx.recv().unwrap()).collect();
+    assert!(
+        reqs[3].starts_with("GET /search/issues?q=is:open+user:acme+user:alice+archived:false"),
+        "{}",
+        reqs[3]
+    );
+    assert_eq!(v[0].reason, "in acme");
+}

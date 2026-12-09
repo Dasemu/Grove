@@ -2,7 +2,7 @@ import { AboutSlint, Button, CheckBox, ComboBox, LineEdit, Palette, ScrollView }
 import { Out, Tone, Theme, Card, Badge, H1, Muted, Term, NavItem, Icon } from "common.slint";
 import { Hub, HomeView, ProjectsView, NamespaceView, RepoView, AccountsView, Avatar } from "forge.slint";
 export { Out, Hub, Theme }
-export { SyncRow, MdLine, RepoCard, InboxRow, ItemRow, CommitRow, GraphRow, GraphPath, GraphLabel, DiffLine, FileView, EntryRow, RunRow, JobRow, Post, CheckRow, AccountRow, NsInfo, ChangeRow } from "forge.slint";
+export { SyncRow, MdLine, RepoCard, InboxRow, ItemRow, CommitRow, GraphRow, GraphPath, GraphLabel, LastCommit, Lang, PrInfo, DiffLine, FileView, EntryRow, RunRow, JobRow, Post, CheckRow, AccountRow, NsInfo, ChangeRow } from "forge.slint";
 
 export struct Wt {
     branch: string,
@@ -664,7 +664,9 @@ export component MainWindow inherits Window {
                             root.go("new");
                         }
                     }
-                    if root.view == "frepo": RepoView { }
+                    if root.view == "frepo": RepoView {
+                        wide: root.width > 1280px;
+                    }
                     if root.view == "accounts": AccountsView {
                         login(id, tok) => {
                             root.login(id, tok);

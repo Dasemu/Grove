@@ -467,6 +467,25 @@ impl Client {
         Ok(v.iter().map(|b| s(b, "name")).collect())
     }
 
+    /// Languages of a repository with their share in percent, largest first.
+    pub fn languages(&self, owner: &str, repo: &str) -> Result<Vec<(String, f64)>> {
+        let v = self.get(&format!("{}/languages", Self::rp(owner, repo)))?;
+        let mut out: Vec<(String, f64)> = v
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(k, n)| n.as_f64().map(|n| (k.clone(), n)))
+            .collect();
+        let total: f64 = out.iter().map(|x| x.1).sum();
+        if total > 0.0 {
+            for x in &mut out {
+                x.1 = x.1 * 100.0 / total;
+            }
+        }
+        out.sort_by(|a, b| b.1.total_cmp(&a.1));
+        Ok(out)
+    }
+
     // ---------- pull requests ----------
 
     fn pull(&self, v: &Value) -> Pull {
@@ -861,6 +880,9 @@ impl Client {
         match self.flavor {
             Flavor::GitHub => {
                 let me = enc(me);
+                // Search has its own, small rate limits (and secondary limits on bursts): one
+                // query per question, and all the owners in one query (repeated `user:`
+                // qualifiers are ORed).
                 let mut queries: Vec<(String, String)> = vec![
                     (
                         format!("is:open+review-requested:{me}"),
@@ -869,8 +891,13 @@ impl Client {
                     (format!("is:open+assignee:{me}"), "assigned".into()),
                     (format!("is:open+author:{me}"), "yours".into()),
                 ];
-                for o in owners {
-                    queries.push((format!("is:open+user:{}", enc(o)), format!("in {o}")));
+                let users: Vec<String> =
+                    owners.iter().map(|o| format!("user:{}", enc(o))).collect();
+                if !users.is_empty() {
+                    queries.push((
+                        format!("is:open+{}", users.join("+")),
+                        "in your owners".into(),
+                    ));
                 }
                 for (q, why) in queries {
                     let v = self.get(&format!(
@@ -881,7 +908,13 @@ impl Client {
                             .as_array()
                             .into_iter()
                             .flatten()
-                            .map(|i| github_inbox(i, &why))
+                            .map(|i| {
+                                let mut it = github_inbox(i, &why);
+                                if why == "in your owners" {
+                                    it.reason = format!("in {}", it.owner);
+                                }
+                                it
+                            })
                             .collect(),
                     );
                 }
