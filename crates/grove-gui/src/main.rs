@@ -871,24 +871,33 @@ fn wire(ui: &MainWindow, ctx: &Ctx) {
             // opens the new repository's page when it is ready.
             let from_home = ui.get_view() == "home";
             let (g, n) = (args[1].clone(), args[2].clone());
-            let hub = ui.global::<Hub>();
-            hub.set_creating(true);
-            hub.set_create_out(out(true, format!("Creating {g}/{n}…")));
+            if from_home {
+                let hub = ui.global::<Hub>();
+                hub.set_creating(true);
+                hub.set_create_out(out(true, format!("Creating {g}/{n}…")));
+            }
             ui.set_new_out(out(true, String::new()));
             let c2 = c.clone();
             run_cli(&c, &ui, None, args, String::new(), move |ui, ok, text| {
+                // The "New repository" screen shows the full output below; only a create
+                // started on Home touches Home's box.
                 let hub = ui.global::<Hub>();
-                hub.set_creating(false);
+                if from_home {
+                    hub.set_create_out(if ok {
+                        out(true, String::new())
+                    } else {
+                        let why = cli_error(&text);
+                        out(false, format!("Could not create {g}/{n}: {why}"))
+                    });
+                    hub.set_creating(false);
+                }
                 if ok {
-                    hub.set_create_out(out(true, String::new()));
                     toast(ui, &format!("Repository {g}/{n} created"), false);
                     hub::invalidate();
                     if from_home {
                         hub::open_created(&c2, &g, &n);
                     }
                 } else {
-                    let why = cli_error(&text);
-                    hub.set_create_out(out(false, format!("Could not create {g}/{n}: {why}")));
                     toast(ui, &format!("Could not create {g}/{n}"), true);
                 }
                 ui.set_new_out(out(ok, text));

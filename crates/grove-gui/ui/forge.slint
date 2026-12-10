@@ -1414,6 +1414,13 @@ export component HomeView inherits HorizontalLayout {
             border-color: Theme.border;
             background: Theme.subtle;
             height: box.preferred-height;
+            // Clear the name once `grove new` succeeded; a failure keeps it for a retry.
+            property <bool> creating: Hub.creating;
+            changed creating => {
+                if !self.creating && Hub.create-out.ok {
+                    repo-name.text = "";
+                }
+            }
             box := VerticalLayout {
                 padding: 12px;
                 spacing: 10px;
@@ -1463,7 +1470,8 @@ export component HomeView inherits HorizontalLayout {
                     text: Hub.create-out.text;
                     color: Hub.create-out.ok ? Theme.muted : Theme.closed;
                     font-size: 12px;
-                    wrap: word-wrap;
+                    // A wrapped Text under-reports its height in a layout: elide instead.
+                    overflow: elide;
                 }
             }
         }
