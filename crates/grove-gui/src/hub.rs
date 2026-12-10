@@ -1021,6 +1021,39 @@ fn set_ns_info(ui: &MainWindow, cfg: &Config, name: &str) {
     });
 }
 
+/// After `grove new` from Home: lists the projects again (the new repository is not in the
+/// cache yet) and opens the repository page of `group/name`.
+pub fn open_created(ctx: &Ctx, group: &str, name: &str) {
+    invalidate();
+    let (group, name) = (group.to_string(), name.to_string());
+    let c = ctx.clone();
+    bg_on(
+        &LIST_GEN,
+        &ctx.weak,
+        LIST_GEN.load(Ordering::SeqCst),
+        |cfg| Ok(list_projects(cfg)),
+        move |ui, r| {
+            let Ok((projects, _)) = r else { return };
+            let key = projects
+                .iter()
+                .find(|p| p.group == group && p.name.eq_ignore_ascii_case(&name))
+                .map(Project::key);
+            HS.with(|h| {
+                let mut h = h.borrow_mut();
+                h.projects = projects;
+                h.projects_at = Some(Instant::now());
+            });
+            set_projects(ui);
+            // Only if the user is still on Home: never pull them away from another screen.
+            if let Some(key) = key
+                && ui.get_view() == "home"
+            {
+                open_repo(&c, &key, "code");
+            }
+        },
+    );
+}
+
 pub fn open_ns(ctx: &Ctx, name: &str) {
     let Some(ui) = ctx.weak.upgrade() else { return };
     bump();
