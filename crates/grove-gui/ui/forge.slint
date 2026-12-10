@@ -228,6 +228,9 @@ export global Hub {
     in property <[RepoCard]> recent;
     in property <[SyncRow]> sync-rows;
     in property <string> home-note;
+    // Quick create on Home: running, and the result line under the box.
+    in property <bool> creating;
+    in property <Out> create-out;
     in property <string> greeting: "Welcome back!";
     in property <string> account-name;
     in property <string> account-sub;
@@ -1411,15 +1414,22 @@ export component HomeView inherits HorizontalLayout {
             border-color: Theme.border;
             background: Theme.subtle;
             height: box.preferred-height;
+            // Clear the name once `grove new` succeeded; a failure keeps it for a retry.
+            property <bool> creating: Hub.creating;
+            changed creating => {
+                if !self.creating && Hub.create-out.ok {
+                    repo-name.text = "";
+                }
+            }
             box := VerticalLayout {
                 padding: 12px;
                 spacing: 10px;
                 repo-name := LineEdit {
                     placeholder-text: "Create a repository: type its name";
+                    enabled: !Hub.creating;
                     accepted => {
-                        if self.text != "" && ns.current-value != "" {
+                        if self.text != "" && ns.current-value != "" && !Hub.creating {
                             root.create(ns.current-value, self.text, vis.current-index == 1);
-                            self.text = "";
                         }
                     }
                 }
@@ -1447,14 +1457,21 @@ export component HomeView inherits HorizontalLayout {
                     }
 
                     Button {
-                        text: "Create";
+                        text: Hub.creating ? "Creating…" : "Create";
                         primary: true;
-                        enabled: repo-name.text != "" && ns.current-value != "";
+                        enabled: repo-name.text != "" && ns.current-value != "" && !Hub.creating;
                         clicked => {
                             root.create(ns.current-value, repo-name.text, vis.current-index == 1);
-                            repo-name.text = "";
                         }
                     }
+                }
+
+                if Hub.create-out.text != "": Text {
+                    text: Hub.create-out.text;
+                    color: Hub.create-out.ok ? Theme.muted : Theme.closed;
+                    font-size: 12px;
+                    // A wrapped Text under-reports its height in a layout: elide instead.
+                    overflow: elide;
                 }
             }
         }

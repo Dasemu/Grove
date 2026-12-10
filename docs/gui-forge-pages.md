@@ -69,3 +69,25 @@ limit". Now:
 - Against the real GitHub and Gitea (only the scripted server); in particular how often the
   back-off triggers with the user's namespaces.
 - Gitea's `mergeable` on old versions (shown as "checking" when it is missing).
+
+## Quick create on Home
+
+"Create" on Home ran `grove new` in the background, but its output went only to the
+"New repository" screen, so on Home nothing visible happened: no progress, an error was never
+shown, and a success was a 5-second toast with the user still on Home. Now:
+
+- the button reads "Creating…" and the box says "Creating group/name…" while `grove new` runs;
+  the name field keeps its text, and a second click is ignored;
+- a failure shows "Could not create group/name: REASON" under the box (the `Error:` line of
+  the command, not a backtrace; elided to one line, the "New repository" screen keeps the full
+  output) plus a red toast, and the name stays for a retry;
+- a success clears the name, shows a toast, lists the projects again and opens the new
+  repository's page, if the user is still on Home;
+- a create started from the "New repository" screen leaves Home's box alone.
+
+Checked under Xvfb at 2x against a scripted Gitea-like server over HTTPS (API plus
+`git http-backend`, a throwaway CA trusted through a local, uncommitted patch of the HTTP
+client): the "Creating…" state; the success path end to end (repository created, initial
+commit pushed, clone under the root, its page opened with the toast, the name cleared on
+Home); and a 409 from the forge shown as the error line. Not verified against a real Gitea or
+GitHub.

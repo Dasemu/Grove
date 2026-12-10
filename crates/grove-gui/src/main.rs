@@ -619,6 +619,17 @@ fn run_settings_cli(ctx: &Ctx, ui: &MainWindow, args: Vec<String>, done_msg: &'s
     });
 }
 
+/// The reason line of a failed CLI command: its `Error: ...` line (a backtrace may follow it
+/// when `RUST_BACKTRACE` is set), else its last non-empty line.
+fn cli_error(text: &str) -> String {
+    text.lines()
+        .find_map(|l| l.strip_prefix("Error: "))
+        .or_else(|| text.lines().rev().find(|l| !l.trim().is_empty()))
+        .unwrap_or("the command failed")
+        .trim()
+        .to_string()
+}
+
 fn out(ok: bool, text: String) -> Out {
     Out {
         ok,
@@ -856,12 +867,40 @@ fn wire(ui: &MainWindow, ctx: &Ctx) {
             if let Some(n) = launcher {
                 args.extend(["--open".into(), n]);
             }
+            // Home has its own quick-create box: it shows progress and the result there, and
+            // opens the new repository's page when it is ready.
+            let from_home = ui.get_view() == "home";
+            let (g, n) = (args[1].clone(), args[2].clone());
+            if from_home {
+                let hub = ui.global::<Hub>();
+                hub.set_creating(true);
+                hub.set_create_out(out(true, format!("Creating {g}/{n}…")));
+            }
             ui.set_new_out(out(true, String::new()));
-            run_cli(&c, &ui, None, args, String::new(), |ui, ok, text| {
-                ui.set_new_out(out(ok, text));
-                if ok {
-                    toast(ui, "Repository created", false);
+            let c2 = c.clone();
+            run_cli(&c, &ui, None, args, String::new(), move |ui, ok, text| {
+                // The "New repository" screen shows the full output below; only a create
+                // started on Home touches Home's box.
+                let hub = ui.global::<Hub>();
+                if from_home {
+                    hub.set_create_out(if ok {
+                        out(true, String::new())
+                    } else {
+                        let why = cli_error(&text);
+                        out(false, format!("Could not create {g}/{n}: {why}"))
+                    });
+                    hub.set_creating(false);
                 }
+                if ok {
+                    toast(ui, &format!("Repository {g}/{n} created"), false);
+                    hub::invalidate();
+                    if from_home {
+                        hub::open_created(&c2, &g, &n);
+                    }
+                } else {
+                    toast(ui, &format!("Could not create {g}/{n}"), true);
+                }
+                ui.set_new_out(out(ok, text));
             });
         }
     });
@@ -1688,4 +1727,23 @@ fn run() -> Result<()> {
     r.context("event loop")?;
     let _ = std::fs::remove_file(&inst_path);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cli_error;
+
+    #[test]
+    fn cli_errors_show_their_reason_not_the_backtrace() {
+        let out = "Error: network error: io: Connection refused (os error 111)\n\nStack backtrace:\n   0: x\n  22: _start\n";
+        assert_eq!(
+            cli_error(out),
+            "network error: io: Connection refused (os error 111)"
+        );
+        assert_eq!(
+            cli_error("cloning…\nfatal: no access\n\n"),
+            "fatal: no access"
+        );
+        assert_eq!(cli_error(""), "the command failed");
+    }
 }
