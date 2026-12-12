@@ -989,7 +989,7 @@ fn print_report(rep: &SyncReport) -> Result<()> {
                 Applied::Declined(why) => {
                     notes.push(format!("snapshot from {m} not applied: {why}"))
                 }
-                Applied::Nothing => {}
+                Applied::Nothing | Applied::AlreadyApplied => {}
             }
         }
         println!("{:<24} {:?}  {}", branch, w.state, notes.join("; "));

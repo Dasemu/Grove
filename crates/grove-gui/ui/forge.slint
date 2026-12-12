@@ -214,6 +214,8 @@ export struct ChangeRow {
 export global Hub {
     // ---- shared ----
     in property <bool> loading;
+    // The inbox search behind Home's pull request and issue lists is running.
+    in property <bool> inbox-loading;
     in property <string> error;
     in property <[string]> namespaces;
 
@@ -1567,7 +1569,7 @@ export component HomeView inherits HorizontalLayout {
             if Hub.home-pulls.length == 0: Rectangle {
                 height: 56px;
                 Text {
-                    text: Hub.loading ? "Loading…" : "No open pull requests need you.";
+                    text: Hub.inbox-loading ? "Loading…" : "No open pull requests need you.";
                     color: Theme.muted;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -1592,7 +1594,7 @@ export component HomeView inherits HorizontalLayout {
             if Hub.home-issues.length == 0: Rectangle {
                 height: 56px;
                 Text {
-                    text: Hub.loading ? "Loading…" : "No open issues need you.";
+                    text: Hub.inbox-loading ? "Loading…" : "No open issues need you.";
                     color: Theme.muted;
                     horizontal-alignment: center;
                     vertical-alignment: center;

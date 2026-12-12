@@ -39,6 +39,9 @@ they may only contain letters, digits, `-` and `_`.
 - `apply_snapshot` declines (changing nothing) on any local work; `read-tree -m -u` additionally
   refuses to overwrite untracked files. Both it and the fast-forward in `receive` also decline when
   the incoming change would overwrite a local *ignored* file (`ignored_conflicts`).
+- A foreign snapshot is applied at most once per branch: `refs/sync-applied/<machine>/<branch>`
+  records the last one applied, so changes the user discards are not brought back on the next
+  pass (`Applied::AlreadyApplied`). A newer snapshot from that machine is applied as usual.
 - `archive_gone` keeps any worktree whose `status --porcelain --ignored` is non-empty (so `.env`
   and similar are never deleted), never archives when the remote lists no branches, and writes a
   backup ref before deleting a branch.
