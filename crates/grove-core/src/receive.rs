@@ -14,6 +14,11 @@ pub const REMOTE: &str = "origin";
 /// Local namespace where other machines' snapshot refs are fetched to.
 pub const REMOTE_SYNC: &str = "refs/sync-remote";
 
+/// `refs/sync-applied/<machine>/<branch>` holds the last snapshot of `<machine>` applied here to
+/// `<branch>`. A snapshot is applied at most once: discarding the changes it brought must not
+/// make the next pass bring them back.
+pub const APPLIED: &str = "refs/sync-applied";
+
 /// Backup refs live in `refs/sync-backup/<machine>/<stamp>/<kind>`; each kind has its own
 /// sub-namespace so refs of different operations in one pass can never collide (D/F conflict).
 pub(crate) fn backup_ref(machine: &str, stamp: &str, kind: &str) -> String {
@@ -310,6 +315,8 @@ pub enum Applied {
     Applied,
     /// Snapshot tree already equals the worktree's committed tree.
     Nothing,
+    /// This very snapshot was applied here before (its changes may have been discarded since).
+    AlreadyApplied,
     Declined(String),
 }
 
@@ -321,6 +328,11 @@ pub fn apply_snapshot(
     machine: &str,
     stamp: &str,
 ) -> Result<Applied, GitError> {
+    let g = Git::new(worktree);
+    let seen = format!("{APPLIED}/{}/{}", snap.machine, current_branch(&g)?);
+    if g.probe(&["rev-parse", "-q", "--verify", &seen])?.as_deref() == Some(snap.commit.as_str()) {
+        return Ok(Applied::AlreadyApplied);
+    }
     let f = facts(worktree)?;
     if f.dirty {
         return Ok(Applied::Declined("worktree has local changes".into()));
@@ -328,7 +340,6 @@ pub fn apply_snapshot(
     if f.ahead {
         return Ok(Applied::Declined("worktree has unpushed commits".into()));
     }
-    let g = Git::new(worktree);
     if g.probe(&["merge-base", "--is-ancestor", "HEAD", &snap.based_on])?
         .is_none()
     {
@@ -357,6 +368,7 @@ pub fn apply_snapshot(
     g.run(&["read-tree", "-m", "-u", "HEAD", &snap.commit])?;
     // Present the changes as working changes, like on the machine that made them.
     g.run(&["reset", "-q"])?;
+    g.run(&["update-ref", &seen, &snap.commit])?;
     Ok(Applied::Applied)
 }
 

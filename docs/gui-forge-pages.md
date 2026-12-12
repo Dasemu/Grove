@@ -48,11 +48,20 @@ limit". Now:
 
 - all owners go in one search (`user:a+user:b`, ORed by GitHub), so a refresh is four searches
   whatever the number of namespaces;
-- the inbox is searched at most every 2 minutes (`INBOX_TTL`); visits in between show the
-  cached items, and only the refresh button forces a new search;
+- the inbox is searched at most every minute (`INBOX_TTL`); visits in between show the
+  cached items, and only the refresh button or a write from Grove forces a new search;
 - a provider that answers 403/429 with "rate limit" is left alone for 5 minutes
   (`RATE_BACKOFF`); the home note says so ("rate limited by the forge, asking again in N min")
   instead of showing GitHub's message.
+
+## Home after a write
+
+Merging or closing a pull request (or closing an issue) from Grove used to leave it on Home for
+up to two minutes: the inbox was cached and writes did not touch it. Now every write (comment,
+review, merge, close, reopen, create) marks the inbox stale, so the next visit to Home searches
+again. A merged or closed item also leaves the cached inbox and the open-items list at once,
+and stays hidden for 10 minutes (`CLOSED_HIDE`) whatever the search returns, because the
+forges' search indexes lag behind the write by seconds to minutes. Reopening it lifts the hold.
 
 ## Opening a pull request or issue
 
