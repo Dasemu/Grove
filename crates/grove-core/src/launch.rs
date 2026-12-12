@@ -1,7 +1,7 @@
 //! Opening a worktree in an editor or tool (`grove open`): the launcher table, terminal
 //! detection, target resolution and a detached spawn. No sync logic lives here.
 
-use crate::config::{Config, Open, expand_home};
+use crate::config::{Config, Open, expand_home, path_name};
 use crate::git::Git;
 use crate::inspect::worktrees;
 use std::path::{Path, PathBuf};
@@ -287,13 +287,10 @@ pub fn resolve_target(cfg: &Config, target: &str) -> Result<PathBuf, String> {
     };
     let root = cfg.root_path();
     let dir = match name.split_once('/') {
-        Some((g, r)) => {
-            let d = root.join(g).join(r);
-            if !is_plain(g) || !is_plain(r) || !d.is_dir() {
-                return Err(format!("no repository {name:?} under {}", root.display()));
-            }
-            d
-        }
+        Some((g, r)) => match (path_name(g), path_name(r)) {
+            (Some(g), Some(r)) if root.join(&g).join(&r).is_dir() => root.join(g).join(r),
+            _ => return Err(format!("no repository {name:?} under {}", root.display())),
+        },
         None => find_repo(cfg, &root, name)?,
     };
     if dir.join(".bare").is_dir() {
@@ -308,15 +305,12 @@ pub fn resolve_target(cfg: &Config, target: &str) -> Result<PathBuf, String> {
     }
 }
 
-fn is_plain(s: &str) -> bool {
-    !s.is_empty() && !s.starts_with('.') && !s.contains(['/', '\\'])
-}
-
 /// `root/<group>/<name>` across all groups: an exact match, else a case-insensitive one.
 fn find_repo(cfg: &Config, root: &Path, name: &str) -> Result<PathBuf, String> {
-    if !is_plain(name) {
+    let Some(name) = path_name(name) else {
         return Err(format!("{name:?} is not a repository name or path"));
-    }
+    };
+    let name = name.as_str();
     let mut exact = Vec::new();
     let mut loose = Vec::new();
     for g in &cfg.groups {
@@ -568,6 +562,24 @@ mod tests {
         assert_eq!(r("app").unwrap(), wt, "an exact match wins");
         std::fs::create_dir_all(root.join("other/app")).unwrap();
         assert!(r("app").unwrap_err().contains("ambiguous"));
+    }
+
+    #[test]
+    fn unicode_group_targets_resolve_in_nfc_or_nfd() {
+        let tmp = crate::test_tmp::TempDir::new("launch-unicode");
+        let root = tmp.path().canonicalize().unwrap();
+        let dir = root.join("Dar\u{ed}o/clawdito");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Config::parse(&format!(
+            "[machine]\nname=\"m\"\n[root]\npath=\"{}\"\n[providers.p]\nkind=\"gitea\"\n\
+             [[groups]]\nname=\"Dar\u{ed}o\"\nprimary=\"p\"\n",
+            root.display()
+        ))
+        .unwrap();
+        for t in ["Dar\u{ed}o/clawdito", "Dari\u{301}o/clawdito", "clawdito"] {
+            assert_eq!(resolve_target(&cfg, t).unwrap(), dir, "{t:?}");
+        }
+        assert!(resolve_target(&cfg, "Dar\u{ed}o/..").is_err());
     }
 
     #[test]

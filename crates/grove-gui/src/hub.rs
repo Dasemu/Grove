@@ -30,7 +30,11 @@ const LOG_BYTES: usize = 300_000;
 /// Projects older than this are listed again on the next visit.
 const PROJECTS_TTL: Duration = Duration::from_secs(120);
 /// The inbox is searched again at most this often (GitHub's search API has small limits).
-const INBOX_TTL: Duration = Duration::from_secs(120);
+/// Writes made from Grove mark it stale at once (see [`after_write`]).
+const INBOX_TTL: Duration = Duration::from_secs(60);
+/// How long an item merged or closed from Grove is kept off the inbox whatever the forge's search
+/// says (its index catches up in seconds to minutes).
+const CLOSED_HIDE: Duration = Duration::from_secs(600);
 /// How long a provider is left alone after it reported a rate limit.
 const RATE_BACKOFF: Duration = Duration::from_secs(300);
 
@@ -220,6 +224,9 @@ struct HubState {
     busy: u32,
     /// When the inbox was last searched.
     inbox_at: Option<Instant>,
+    /// Items merged or closed from Grove, keyed by [`item_key`], with when: the forges' search
+    /// indexes lag behind, so a search right after still lists them.
+    closed: HashMap<String, Instant>,
     /// The repository's commit graph (one row per commit).
     graph: Vec<GraphRow>,
     /// The Commits tab lists the graph's commits (a commit was opened from the graph).
@@ -288,7 +295,10 @@ fn bg_on<T: Send + 'static>(
     busy(weak, 1);
     let weak = weak.clone();
     std::thread::spawn(move || {
-        let r = work(&cfg);
+        // A panicking job must still reach `done`: otherwise the busy count never drops and
+        // every "Loading…" in the app stays up for good.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&cfg)))
+            .unwrap_or_else(|p| Err(anyhow::anyhow!("internal error: {}", panic_text(&p))));
         let _ = slint::invoke_from_event_loop(move || {
             busy(&weak, -1);
             if epoch_id != counter.load(Ordering::SeqCst) {
@@ -299,6 +309,14 @@ fn bg_on<T: Send + 'static>(
             }
         });
     });
+}
+
+/// The message of a caught panic payload.
+fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a background job panicked".into())
 }
 
 fn busy(weak: &Weak<MainWindow>, d: i32) {
@@ -923,6 +941,9 @@ fn refresh(ctx: &Ctx, force: bool, inbox: bool) {
     }
     let hub = ui.global::<Hub>();
     hub.set_error("".into());
+    if inbox {
+        hub.set_inbox_loading(true);
+    }
     bg_on(
         &LIST_GEN,
         &ctx.weak,
@@ -943,6 +964,9 @@ fn refresh(ctx: &Ctx, force: bool, inbox: bool) {
         },
         move |ui, r| {
             let hub = ui.global::<Hub>();
+            if inbox {
+                hub.set_inbox_loading(false);
+            }
             match r {
                 Ok((projects, items, errors)) => {
                     HS.with(|h| {
@@ -950,6 +974,12 @@ fn refresh(ctx: &Ctx, force: bool, inbox: bool) {
                         h.projects = projects;
                         h.projects_at = Some(Instant::now());
                         if inbox {
+                            h.closed.retain(|_, t| t.elapsed() < CLOSED_HIDE);
+                            let closed = &h.closed;
+                            let items: Vec<_> = items
+                                .into_iter()
+                                .filter(|(i, pid, _)| !hidden(closed, i, pid))
+                                .collect();
                             h.inbox = items;
                             h.inbox_at = Some(Instant::now());
                         }
@@ -1019,6 +1049,39 @@ fn set_ns_info(ui: &MainWindow, cfg: &Config, name: &str) {
         }
         .into(),
     });
+}
+
+/// After `grove new` from Home: lists the projects again (the new repository is not in the
+/// cache yet) and opens the repository page of `group/name`.
+pub fn open_created(ctx: &Ctx, group: &str, name: &str) {
+    invalidate();
+    let (group, name) = (group.to_string(), name.to_string());
+    let c = ctx.clone();
+    bg_on(
+        &LIST_GEN,
+        &ctx.weak,
+        LIST_GEN.load(Ordering::SeqCst),
+        |cfg| Ok(list_projects(cfg)),
+        move |ui, r| {
+            let Ok((projects, _)) = r else { return };
+            let key = projects
+                .iter()
+                .find(|p| p.group == group && p.name.eq_ignore_ascii_case(&name))
+                .map(Project::key);
+            HS.with(|h| {
+                let mut h = h.borrow_mut();
+                h.projects = projects;
+                h.projects_at = Some(Instant::now());
+            });
+            set_projects(ui);
+            // Only if the user is still on Home: never pull them away from another screen.
+            if let Some(key) = key
+                && ui.get_view() == "home"
+            {
+                open_repo(&c, &key, "code");
+            }
+        },
+    );
 }
 
 pub fn open_ns(ctx: &Ctx, name: &str) {
@@ -2101,6 +2164,40 @@ fn write(
     );
 }
 
+/// Keeps Home and the lists in step with a write on item `n` of the open repository: the inbox
+/// is searched again on the next visit, and an item that was `closed` (merged or closed) leaves
+/// the inbox and the open-items list at once instead of waiting for the next search.
+fn after_write(ui: &MainWindow, n: u64, pull: bool, closed: bool) {
+    let Some(t) = target() else { return };
+    let key = item_key(&t.pid, &t.owner, &t.name, n, pull);
+    HS.with(|h| {
+        let mut h = h.borrow_mut();
+        h.inbox_at = None;
+        if closed {
+            h.closed.insert(key, Instant::now());
+            let closed = std::mem::take(&mut h.closed);
+            h.inbox.retain(|(i, pid, _)| !hidden(&closed, i, pid));
+            h.closed = closed;
+        } else {
+            // Reopened (or commented on): the search is right about it again.
+            h.closed.remove(&key);
+        }
+    });
+    if closed {
+        let hub = ui.global::<Hub>();
+        let keep = |rows: ModelRc<ItemRow>| -> ModelRc<ItemRow> {
+            model(rows.iter().filter(|r| r.number as u64 != n).collect())
+        };
+        if pull && hub.get_pr_state() == "open" {
+            hub.set_pulls(keep(hub.get_pulls()));
+        }
+        if !pull && hub.get_issue_state() == "open" {
+            hub.set_issues(keep(hub.get_issues()));
+        }
+    }
+    set_projects(ui);
+}
+
 /// The pull request or issue on screen: (number, is a pull request).
 fn current_item(ui: &MainWindow) -> Option<(u64, bool)> {
     let hub = ui.global::<Hub>();
@@ -2114,6 +2211,30 @@ fn current_item(ui: &MainWindow) -> Option<(u64, bool)> {
             None
         }
     })
+}
+
+/// Identifies a pull request or issue across providers.
+fn item_key(pid: &str, owner: &str, repo: &str, n: u64, pull: bool) -> String {
+    format!(
+        "{pid}|{}|{}|{}{n}",
+        owner.to_lowercase(),
+        repo.to_lowercase(),
+        if pull { "pull/" } else { "issue/" }
+    )
+}
+
+/// Whether inbox item `i` of provider `pid` was closed from Grove a moment ago.
+fn hidden(closed: &HashMap<String, Instant>, i: &forge::InboxItem, pid: &str) -> bool {
+    closed
+        .get(&item_key(pid, &i.owner, &i.repo, i.number, i.is_pull))
+        .is_some_and(|t| t.elapsed() < CLOSED_HIDE)
+}
+
+/// [`after_write`] from a write's `after` callback.
+fn written(ctx: &Ctx, n: u64, pull: bool, closed: bool) {
+    if let Some(ui) = ctx.weak.upgrade() {
+        after_write(&ui, n, pull, closed);
+    }
 }
 
 fn reopen_item(ctx: &Ctx, n: u64, pull: bool) {
@@ -2736,7 +2857,10 @@ pub fn wire(ui: &MainWindow, ctx: &Ctx, config_path: Option<PathBuf>) {
                     .client
                     .comment(&t.owner, &t.name, n, &body)?)
             },
-            move |c| reopen_item(c, n, pull),
+            move |c| {
+                written(c, n, pull, false);
+                reopen_item(c, n, pull);
+            },
         );
     });
     let c = ctx.clone();
@@ -2759,7 +2883,10 @@ pub fn wire(ui: &MainWindow, ctx: &Ctx, config_path: Option<PathBuf>) {
                     .client
                     .review(&t.owner, &t.name, n, ev, &body)?)
             },
-            move |c| open_pr(c, n),
+            move |c| {
+                written(c, n, true, false);
+                open_pr(c, n);
+            },
         );
     });
     let c = ctx.clone();
@@ -2783,7 +2910,10 @@ pub fn wire(ui: &MainWindow, ctx: &Ctx, config_path: Option<PathBuf>) {
                 &c2,
                 "Pull request merged",
                 move |cfg, t| Ok(conn(cfg, &t.pid)?.client.merge(&t.owner, &t.name, n, m)?),
-                move |c| open_pr(c, n),
+                move |c| {
+                    written(c, n, true, true);
+                    open_pr(c, n);
+                },
             );
         }));
     });
@@ -2801,7 +2931,10 @@ pub fn wire(ui: &MainWindow, ctx: &Ctx, config_path: Option<PathBuf>) {
                     .client
                     .set_state(&t.owner, &t.name, n, open, pull)?)
             },
-            move |c| reopen_item(c, n, pull),
+            move |c| {
+                written(c, n, pull, !open);
+                reopen_item(c, n, pull);
+            },
         );
     });
     let c = ctx.clone();
@@ -2829,6 +2962,7 @@ pub fn wire(ui: &MainWindow, ctx: &Ctx, config_path: Option<PathBuf>) {
                 if let Some(ui) = c.weak.upgrade() {
                     ui.global::<Hub>().set_new_pr_form(false);
                 }
+                written(c, n, true, false);
                 open_pr(c, n);
             },
         );
@@ -2853,6 +2987,7 @@ pub fn wire(ui: &MainWindow, ctx: &Ctx, config_path: Option<PathBuf>) {
                 if let Some(ui) = c.weak.upgrade() {
                     ui.global::<Hub>().set_new_issue_form(false);
                 }
+                written(c, n, false, false);
                 open_issue(c, n);
             },
         );
@@ -2909,6 +3044,30 @@ pub fn wire(ui: &MainWindow, ctx: &Ctx, config_path: Option<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn items_closed_from_grove_stay_off_the_inbox() {
+        let item = |n: u64, pull: bool| forge::InboxItem {
+            owner: "Dasemu".into(),
+            repo: "Grove".into(),
+            number: n,
+            is_pull: pull,
+            ..Default::default()
+        };
+        let mut closed = HashMap::new();
+        closed.insert(item_key("gh", "dasemu", "grove", 32, true), Instant::now());
+        assert!(hidden(&closed, &item(32, true), "gh"));
+        // Another number, the issue with the same number, another provider.
+        assert!(!hidden(&closed, &item(31, true), "gh"));
+        assert!(!hidden(&closed, &item(32, false), "gh"));
+        assert!(!hidden(&closed, &item(32, true), "gitea"));
+        // The hold ends once the forge's search has had time to catch up.
+        closed.insert(
+            item_key("gh", "Dasemu", "Grove", 32, true),
+            Instant::now() - CLOSED_HIDE,
+        );
+        assert!(!hidden(&closed, &item(32, true), "gh"));
+    }
 
     #[test]
     fn rate_limits_are_recognised() {

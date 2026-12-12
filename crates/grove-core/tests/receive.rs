@@ -173,6 +173,42 @@ fn snapshot_roundtrip_between_machines() {
 }
 
 #[test]
+fn discarded_snapshot_changes_are_not_applied_again() {
+    let w = world();
+    fs::write(w.d1.join("a.txt"), "1\nwip\n").unwrap();
+    take(&w.d1, "m1", "t1").unwrap();
+    push_snapshot(&w.d1, "m1", REMOTE).unwrap();
+    fetch(&w.d2, REMOTE).unwrap();
+    let snap = foreign_snapshots(&w.d2, "m2").unwrap().remove(0);
+    assert_eq!(
+        apply_snapshot(&w.d2, &snap, "m2", "t2").unwrap(),
+        Applied::Applied
+    );
+    // The user throws the changes away: the same snapshot must not bring them back.
+    w.g2.run(&["checkout", "--", "."]).unwrap();
+    assert_eq!(
+        apply_snapshot(&w.d2, &snap, "m2", "t3").unwrap(),
+        Applied::AlreadyApplied
+    );
+    assert_eq!(fs::read_to_string(w.d2.join("a.txt")).unwrap(), "1\n");
+
+    // A newer snapshot from the same machine is applied as usual.
+    fs::write(w.d1.join("a.txt"), "1\nwip 2\n").unwrap();
+    take(&w.d1, "m1", "t4").unwrap();
+    push_snapshot(&w.d1, "m1", REMOTE).unwrap();
+    fetch(&w.d2, REMOTE).unwrap();
+    let snap = foreign_snapshots(&w.d2, "m2").unwrap().remove(0);
+    assert_eq!(
+        apply_snapshot(&w.d2, &snap, "m2", "t5").unwrap(),
+        Applied::Applied
+    );
+    assert_eq!(
+        fs::read_to_string(w.d2.join("a.txt")).unwrap(),
+        "1\nwip 2\n"
+    );
+}
+
+#[test]
 fn snapshot_is_declined_when_target_has_local_work() {
     let w = world();
     fs::write(w.d1.join("x.txt"), "x\n").unwrap();
