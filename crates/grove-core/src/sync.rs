@@ -178,6 +178,8 @@ fn sync_worktree(r: &mut WorktreeReport, branch: &str, o: &Options, fetched: boo
                         r.applied = Some((s.machine, Applied::Applied));
                         break;
                     }
+                    // Seen before: nothing to report on every pass.
+                    Ok(Applied::AlreadyApplied) => {}
                     Ok(other) => r.applied = Some((s.machine, other)),
                     Err(e) => r.errors.push(format!("apply: {e}")),
                 }
