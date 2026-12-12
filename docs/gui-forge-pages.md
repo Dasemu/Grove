@@ -54,6 +54,19 @@ limit". Now:
   (`RATE_BACKOFF`); the home note says so ("rate limited by the forge, asking again in N min")
   instead of showing GitHub's message.
 
+## Opening a pull request or issue
+
+Opening a pull request read the detail, comments, reviews, commits, files and checks one after
+the other, and showed nothing until the last answer came. Now two jobs run side by side: the
+conversation (detail, with comments and reviews read in parallel) and the rest (commits and
+files in parallel, then the checks of the head commit as soon as the detail names it). Each
+part is shown when it arrives, so the page waits for the slowest request instead of the sum.
+An issue reads its detail and comments in parallel too.
+
+Pages read during the session are kept in memory (`PAGES`): reopening one shows it at once
+while it is read again. A write on the item drops its cached page; a config change or login
+drops them all.
+
 ## Checked
 
 - Unit tests: local clone reads (branches, remote-tracking first, tree, files, last commit,
