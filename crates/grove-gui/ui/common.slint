@@ -40,6 +40,29 @@ export global Tone {
     }
 }
 
+// A placeholder bar that pulses while its content is being read.
+export component Skeleton inherits Rectangle {
+    min-height: 12px;
+    border-radius: 4px;
+    background: Theme.selected;
+    opacity: 0.6 + 0.3 * Math.sin(animation-tick() / 1.4s * 360deg);
+}
+
+// Placeholder for a block of text: a few lines of different lengths.
+export component SkeletonLines inherits VerticalLayout {
+    spacing: 10px;
+    for w in [0.92, 0.8, 0.86, 0.55]: HorizontalLayout {
+        Skeleton {
+            height: 12px;
+            horizontal-stretch: w * 100;
+        }
+
+        Rectangle {
+            horizontal-stretch: (1 - w) * 100;
+        }
+    }
+}
+
 export component Card inherits Rectangle {
     background: Theme.surface;
     border-radius: 6px;
