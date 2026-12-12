@@ -288,7 +288,10 @@ fn bg_on<T: Send + 'static>(
     busy(weak, 1);
     let weak = weak.clone();
     std::thread::spawn(move || {
-        let r = work(&cfg);
+        // A panicking job must still reach `done`: otherwise the busy count never drops and
+        // every "Loading…" in the app stays up for good.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&cfg)))
+            .unwrap_or_else(|p| Err(anyhow::anyhow!("internal error: {}", panic_text(&p))));
         let _ = slint::invoke_from_event_loop(move || {
             busy(&weak, -1);
             if epoch_id != counter.load(Ordering::SeqCst) {
@@ -299,6 +302,14 @@ fn bg_on<T: Send + 'static>(
             }
         });
     });
+}
+
+/// The message of a caught panic payload.
+fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a background job panicked".into())
 }
 
 fn busy(weak: &Weak<MainWindow>, d: i32) {
@@ -923,6 +934,9 @@ fn refresh(ctx: &Ctx, force: bool, inbox: bool) {
     }
     let hub = ui.global::<Hub>();
     hub.set_error("".into());
+    if inbox {
+        hub.set_inbox_loading(true);
+    }
     bg_on(
         &LIST_GEN,
         &ctx.weak,
@@ -943,6 +957,9 @@ fn refresh(ctx: &Ctx, force: bool, inbox: bool) {
         },
         move |ui, r| {
             let hub = ui.global::<Hub>();
+            if inbox {
+                hub.set_inbox_loading(false);
+            }
             match r {
                 Ok((projects, items, errors)) => {
                     HS.with(|h| {
