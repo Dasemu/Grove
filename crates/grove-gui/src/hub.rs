@@ -1775,6 +1775,105 @@ fn posts(mut v: Vec<forge::Comment>) -> ModelRc<Post> {
     )
 }
 
+/// What a pull request page shows, as read from the forge: the conversation (detail, comments
+/// and reviews) and the rest (commits, files, checks; `None` where the forge refused).
+#[derive(Clone, Default)]
+struct PrData {
+    talk: Option<(forge::Pull, Vec<forge::Comment>)>,
+    rest: Option<PrRest>,
+}
+
+type PrRest = (
+    Option<Vec<forge::Commit>>,
+    Option<Vec<FileDiff>>,
+    Option<Vec<forge::Check>>,
+);
+
+/// Pages read recently, keyed by [`page_key`]: reopening one shows it at once while it is read
+/// again.
+#[derive(Default)]
+struct PageCache {
+    pulls: HashMap<String, PrData>,
+    issues: HashMap<String, (forge::Issue, Vec<forge::Comment>)>,
+}
+
+thread_local! {
+    static PAGES: RefCell<PageCache> = RefCell::new(PageCache::default());
+}
+
+fn page_key(t: &Target, n: u64) -> String {
+    format!("{}|{}|{}|{n}", t.pid, t.owner, t.name)
+}
+
+/// Header, description, conversation and merge box of pull request `p`.
+fn show_pr_talk(ui: &MainWindow, p: &forge::Pull, talk: &[forge::Comment]) {
+    let hub = ui.global::<Hub>();
+    let mut info = hub.get_pr_info();
+    info.base = p.base.clone().into();
+    info.head = p.head.clone().into();
+    info.mergeable = match p.mergeable {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    }
+    .into();
+    info.draft = p.draft;
+    info.comments = talk.len() as i32;
+    info.created = ago(&p.created_at).into();
+    info.initial = initial(&p.author);
+    hub.set_pr_info(info);
+    let mut row = pull_row(p);
+    row.meta = match p.mergeable {
+        Some(true) => "The forge reports no conflicts with the base branch.",
+        Some(false) => {
+            "The forge reports conflicts (or a failing requirement): merging may be refused."
+        }
+        None => "The forge has not computed whether this can be merged yet.",
+    }
+    .into();
+    HS.with(|h| h.borrow_mut().pr_head_sha = p.head_sha.clone());
+    hub.set_pr_branches(format!("{} into {}", p.head, p.base).into());
+    hub.set_pr(row);
+    hub.set_pr_body(md_model(&p.body));
+    hub.set_pr_posts(posts(talk.to_vec()));
+}
+
+/// Counts in the header and the tabs, and the Commits, Checks and Files tabs.
+fn show_pr_rest(ui: &MainWindow, (commits, files, checks): &PrRest) {
+    let hub = ui.global::<Hub>();
+    let checks = checks.clone().unwrap_or_default();
+    let state = |s: &str| checks.iter().filter(|c| c.state == s).count() as i32;
+    let failed = checks
+        .iter()
+        .filter(|c| matches!(c.state.as_str(), "failure" | "error" | "cancelled"))
+        .count() as i32;
+    let ok = state("success") + state("neutral") + state("skipped");
+    let files = files.clone().unwrap_or_default();
+    let mut info = hub.get_pr_info();
+    info.commits = commits.as_ref().map(|v| v.len() as i32).unwrap_or(-1);
+    info.files = files.len() as i32;
+    info.additions = files.iter().map(|f| f.additions as i32).sum();
+    info.deletions = files.iter().map(|f| f.deletions as i32).sum();
+    info.checks = checks.len() as i32;
+    info.checks_ok = ok;
+    info.checks_failed = failed;
+    info.checks_pending = checks.len() as i32 - ok - failed;
+    hub.set_pr_info(info);
+    hub.set_pr_files(files_model(&files));
+    if let Some(v) = commits {
+        hub.set_pr_commits(commit_rows(v.clone()));
+    }
+    hub.set_pr_checks(model(
+        checks
+            .iter()
+            .map(|c| CheckRow {
+                name: c.name.clone().into(),
+                state: c.state.clone().into(),
+            })
+            .collect(),
+    ));
+}
+
 fn open_pr(ctx: &Ctx, n: u64) {
     let (Some(ui), Some(t)) = (ctx.weak.upgrade(), target()) else {
         return;
@@ -1784,99 +1883,94 @@ fn open_pr(ctx: &Ctx, n: u64) {
     hub.set_pr_open(true);
     hub.set_new_pr_form(false);
     hub.set_pr_tab("conversation".into());
-    hub.set_pr_files(model(vec![]));
-    hub.set_pr_commits(model(vec![]));
-    hub.set_pr_checks(model(vec![]));
-    hub.set_pr_posts(model(vec![]));
-    hub.set_pr_body(model(vec![]));
-    hub.set_pr_info(PrInfo {
-        commits: -1,
-        mergeable: "unknown".into(),
-        ..Default::default()
-    });
     hub.set_merge_confirm(false);
     hub.set_action_out(Out {
         text: "".into(),
         ok: true,
     });
     HS.with(|h| h.borrow_mut().pr = n);
+    let key = page_key(&t, n);
+    // A page read before shows at once; the forge is asked again either way.
+    let cached = PAGES.with(|c| c.borrow().pulls.get(&key).cloned());
+    match &cached {
+        Some(PrData { talk, rest }) => {
+            if let Some((p, talk)) = talk {
+                show_pr_talk(&ui, p, talk);
+            }
+            if let Some(rest) = rest {
+                show_pr_rest(&ui, rest);
+            }
+        }
+        None => {
+            hub.set_pr_files(model(vec![]));
+            hub.set_pr_commits(model(vec![]));
+            hub.set_pr_checks(model(vec![]));
+            hub.set_pr_posts(model(vec![]));
+            hub.set_pr_body(model(vec![]));
+            hub.set_pr_info(PrInfo {
+                commits: -1,
+                mergeable: "unknown".into(),
+                ..Default::default()
+            });
+        }
+    }
     let epoch_id = bump();
+    // The checks need the head commit, which comes with the detail.
+    let (sha_tx, sha_rx) = std::sync::mpsc::channel::<String>();
+    // Conversation: the detail, comments and reviews, read side by side.
+    let (t1, k1) = (t.clone(), key.clone());
+    bg(
+        &ctx.weak,
+        epoch_id,
+        move |cfg| {
+            let c = conn(cfg, &t1.pid)?;
+            let (o, r) = (&t1.owner, &t1.name);
+            std::thread::scope(|sc| {
+                let comments = sc.spawn(|| c.client.comments(o, r, n));
+                let reviews = sc.spawn(|| c.client.reviews(o, r, n));
+                let p = c.client.pull_detail(o, r, n);
+                let _ = sha_tx.send(p.as_ref().map(|p| p.head_sha.clone()).unwrap_or_default());
+                let p = p?;
+                let mut talk = comments
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("reading the comments failed"))??;
+                talk.extend(reviews.join().ok().and_then(|r| r.ok()).unwrap_or_default());
+                Ok((p, talk))
+            })
+        },
+        move |ui, r| match r {
+            Ok((p, talk)) => {
+                show_pr_talk(ui, &p, &talk);
+                PAGES.with(|c| c.borrow_mut().pulls.entry(k1).or_default().talk = Some((p, talk)));
+            }
+            Err(e) => ui.global::<Hub>().set_error(err_text(&e)),
+        },
+    );
+    // Everything the header counts and the other tabs list, so they open without waiting.
     bg(
         &ctx.weak,
         epoch_id,
         move |cfg| {
             let c = conn(cfg, &t.pid)?;
-            let p = c.client.pull_detail(&t.owner, &t.name, n)?;
-            let mut talk = c.client.comments(&t.owner, &t.name, n)?;
-            talk.extend(c.client.reviews(&t.owner, &t.name, n).unwrap_or_default());
-            // Everything the header and the merge box count, read up front so the tabs open
-            // without waiting.
-            let commits = c.client.pull_commits(&t.owner, &t.name, n).ok();
-            let files = c.client.pull_files(&t.owner, &t.name, n).ok();
-            let checks = c.client.checks(&t.owner, &t.name, &p.head_sha).ok();
-            Ok((p, talk, commits, files, checks))
+            let (o, r) = (&t.owner, &t.name);
+            Ok(std::thread::scope(|sc| {
+                let commits = sc.spawn(|| c.client.pull_commits(o, r, n).ok());
+                let files = sc.spawn(|| c.client.pull_files(o, r, n).ok());
+                let checks = match sha_rx.recv() {
+                    Ok(sha) if !sha.is_empty() => c.client.checks(o, r, &sha).ok(),
+                    _ => None,
+                };
+                (
+                    commits.join().ok().flatten(),
+                    files.join().ok().flatten(),
+                    checks,
+                )
+            }))
         },
-        |ui, r| {
-            let hub = ui.global::<Hub>();
-            match r {
-                Ok((p, talk, commits, files, checks)) => {
-                    let checks = checks.unwrap_or_default();
-                    let state = |s: &str| checks.iter().filter(|c| c.state == s).count() as i32;
-                    let failed = checks
-                        .iter()
-                        .filter(|c| matches!(c.state.as_str(), "failure" | "error" | "cancelled"))
-                        .count() as i32;
-                    let ok = state("success") + state("neutral") + state("skipped");
-                    let files = files.unwrap_or_default();
-                    hub.set_pr_info(PrInfo {
-                        base: p.base.clone().into(),
-                        head: p.head.clone().into(),
-                        commits: commits.as_ref().map(|v| v.len() as i32).unwrap_or(-1),
-                        files: files.len() as i32,
-                        additions: files.iter().map(|f| f.additions as i32).sum(),
-                        deletions: files.iter().map(|f| f.deletions as i32).sum(),
-                        checks: checks.len() as i32,
-                        checks_ok: ok,
-                        checks_failed: failed,
-                        checks_pending: checks.len() as i32 - ok - failed,
-                        mergeable: match p.mergeable {
-                            Some(true) => "yes",
-                            Some(false) => "no",
-                            None => "unknown",
-                        }
-                        .into(),
-                        draft: p.draft,
-                        comments: talk.len() as i32,
-                        created: ago(&p.created_at).into(),
-                        initial: initial(&p.author),
-                    });
-                    hub.set_pr_files(files_model(&files));
-                    if let Some(v) = commits {
-                        hub.set_pr_commits(commit_rows(v));
-                    }
-                    hub.set_pr_checks(model(
-                        checks
-                            .iter()
-                            .map(|c| CheckRow {
-                                name: c.name.clone().into(),
-                                state: c.state.clone().into(),
-                            })
-                            .collect(),
-                    ));
-                    let mut row = pull_row(&p);
-                    row.meta = match p.mergeable {
-                        Some(true) => "The forge reports no conflicts with the base branch.",
-                        Some(false) => "The forge reports conflicts (or a failing requirement): merging may be refused.",
-                        None => "The forge has not computed whether this can be merged yet.",
-                    }
-                    .into();
-                    HS.with(|h| h.borrow_mut().pr_head_sha = p.head_sha.clone());
-                    hub.set_pr_branches(format!("{} into {}", p.head, p.base).into());
-                    hub.set_pr(row);
-                    hub.set_pr_body(md_model(&p.body));
-                    hub.set_pr_posts(posts(talk));
-                }
-                Err(e) => hub.set_error(err_text(&e)),
+        move |ui, r| {
+            if let Ok(rest) = r {
+                show_pr_rest(ui, &rest);
+                PAGES.with(|c| c.borrow_mut().pulls.entry(key).or_default().rest = Some(rest));
             }
         },
     );
@@ -1960,6 +2054,15 @@ fn load_issues(ctx: &Ctx) {
     );
 }
 
+fn show_issue(ui: &MainWindow, i: &forge::Issue, talk: &[forge::Comment]) {
+    let hub = ui.global::<Hub>();
+    hub.set_issue_initial(initial(&i.author));
+    hub.set_issue_created(ago(&i.created_at).into());
+    hub.set_issue(issue_row(i));
+    hub.set_issue_body(md_model(&i.body));
+    hub.set_issue_posts(posts(talk.to_vec()));
+}
+
 fn open_issue(ctx: &Ctx, n: u64) {
     let (Some(ui), Some(t)) = (ctx.weak.upgrade(), target()) else {
         return;
@@ -1968,36 +2071,41 @@ fn open_issue(ctx: &Ctx, n: u64) {
     hub.set_tab("issues".into());
     hub.set_issue_open(true);
     hub.set_new_issue_form(false);
-    hub.set_issue_posts(model(vec![]));
-    hub.set_issue_body(model(vec![]));
     hub.set_action_out(Out {
         text: "".into(),
         ok: true,
     });
     HS.with(|h| h.borrow_mut().issue = n);
+    let key = page_key(&t, n);
+    match PAGES.with(|c| c.borrow().issues.get(&key).cloned()) {
+        Some((i, talk)) => show_issue(&ui, &i, &talk),
+        None => {
+            hub.set_issue_posts(model(vec![]));
+            hub.set_issue_body(model(vec![]));
+        }
+    }
     let epoch_id = bump();
     bg(
         &ctx.weak,
         epoch_id,
         move |cfg| {
             let c = conn(cfg, &t.pid)?;
-            Ok((
-                c.client.issue_detail(&t.owner, &t.name, n)?,
-                c.client.comments(&t.owner, &t.name, n)?,
-            ))
+            let (o, r) = (&t.owner, &t.name);
+            std::thread::scope(|sc| {
+                let talk = sc.spawn(|| c.client.comments(o, r, n));
+                let i = c.client.issue_detail(o, r, n)?;
+                let talk = talk
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("reading the comments failed"))??;
+                Ok((i, talk))
+            })
         },
-        |ui, r| {
-            let hub = ui.global::<Hub>();
-            match r {
-                Ok((i, talk)) => {
-                    hub.set_issue_initial(initial(&i.author));
-                    hub.set_issue_created(ago(&i.created_at).into());
-                    hub.set_issue(issue_row(&i));
-                    hub.set_issue_body(md_model(&i.body));
-                    hub.set_issue_posts(posts(talk));
-                }
-                Err(e) => hub.set_error(err_text(&e)),
+        move |ui, r| match r {
+            Ok((i, talk)) => {
+                show_issue(ui, &i, &talk);
+                PAGES.with(|c| c.borrow_mut().issues.insert(key, (i, talk)));
             }
+            Err(e) => ui.global::<Hub>().set_error(err_text(&e)),
         },
     );
 }
@@ -2144,6 +2252,18 @@ fn write(
             let hub = ui.global::<Hub>();
             match r {
                 Ok(()) => {
+                    // The cached page of the item is out of date now: don't show it again.
+                    if let Some(t) = target() {
+                        let (pr, issue) = HS.with(|h| {
+                            let h = h.borrow();
+                            (h.pr, h.issue)
+                        });
+                        PAGES.with(|c| {
+                            let mut c = c.borrow_mut();
+                            c.pulls.remove(&page_key(&t, pr));
+                            c.issues.remove(&page_key(&t, issue));
+                        });
+                    }
                     hub.set_action_out(Out {
                         text: ok_msg.into(),
                         ok: true,
@@ -2629,6 +2749,7 @@ pub fn set_namespaces(ui: &MainWindow, names: &[String]) {
 pub fn invalidate() {
     conns().lock().unwrap().clear();
     HS.with(|h| h.borrow_mut().projects_at = None);
+    PAGES.with(|c| *c.borrow_mut() = PageCache::default());
 }
 
 pub fn wire(ui: &MainWindow, ctx: &Ctx, config_path: Option<PathBuf>) {

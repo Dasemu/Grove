@@ -63,6 +63,19 @@ again. A merged or closed item also leaves the cached inbox and the open-items l
 and stays hidden for 10 minutes (`CLOSED_HIDE`) whatever the search returns, because the
 forges' search indexes lag behind the write by seconds to minutes. Reopening it lifts the hold.
 
+## Opening a pull request or issue
+
+Opening a pull request read the detail, comments, reviews, commits, files and checks one after
+the other, and showed nothing until the last answer came. Now two jobs run side by side: the
+conversation (detail, with comments and reviews read in parallel) and the rest (commits and
+files in parallel, then the checks of the head commit as soon as the detail names it). Each
+part is shown when it arrives, so the page waits for the slowest request instead of the sum.
+An issue reads its detail and comments in parallel too.
+
+Pages read during the session are kept in memory (`PAGES`): reopening one shows it at once
+while it is read again. A write on the item drops its cached page; a config change or login
+drops them all.
+
 ## Checked
 
 - Unit tests: local clone reads (branches, remote-tracking first, tree, files, last commit,
