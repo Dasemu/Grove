@@ -1152,6 +1152,9 @@ pub fn open_repo(ctx: &Ctx, key: &str, tab: &str) {
     hub.set_branch_count(0);
     hub.set_languages(model(vec![]));
     hub.set_open_pulls(-1);
+    // Another repository's lists must not stand in for this one's (see `known_row`).
+    hub.set_pulls(model(vec![]));
+    hub.set_issues(model(vec![]));
     hub.set_action_out(Out {
         text: "".into(),
         ok: true,
@@ -1874,6 +1877,46 @@ fn show_pr_rest(ui: &MainWindow, (commits, files, checks): &PrRest) {
     ));
 }
 
+/// What is already on screen about pull request (or issue) `n` of `t`: its row in the open list
+/// or in the inbox. Only the number when neither has it.
+fn known_row(ui: &MainWindow, t: &Target, n: u64, pull: bool) -> ItemRow {
+    let hub = ui.global::<Hub>();
+    let list = if pull {
+        hub.get_pulls()
+    } else {
+        hub.get_issues()
+    };
+    if let Some(r) = list.iter().find(|r| r.number as u64 == n) {
+        return r;
+    }
+    let from_inbox = HS.with(|h| {
+        h.borrow()
+            .inbox
+            .iter()
+            .find(|(i, pid, _)| {
+                i.number == n
+                    && i.is_pull == pull
+                    && *pid == t.pid
+                    && i.owner.eq_ignore_ascii_case(&t.owner)
+                    && i.repo.eq_ignore_ascii_case(&t.name)
+            })
+            .map(|(i, _, _)| ItemRow {
+                number: n as i32,
+                title: i.title.clone().into(),
+                author: i.author.clone().into(),
+                state: "open".into(),
+                updated: ago(&i.updated_at).into(),
+                url: i.url.clone().into(),
+                ..Default::default()
+            })
+    });
+    from_inbox.unwrap_or(ItemRow {
+        number: n as i32,
+        state: "open".into(),
+        ..Default::default()
+    })
+}
+
 fn open_pr(ctx: &Ctx, n: u64) {
     let (Some(ui), Some(t)) = (ctx.weak.upgrade(), target()) else {
         return;
@@ -1907,13 +1950,26 @@ fn open_pr(ctx: &Ctx, n: u64) {
             hub.set_pr_checks(model(vec![]));
             hub.set_pr_posts(model(vec![]));
             hub.set_pr_body(model(vec![]));
+            // What the clicked row already says, so the header never shows another pull request.
+            let row = known_row(&ui, &t, n, true);
             hub.set_pr_info(PrInfo {
                 commits: -1,
+                comments: -1,
+                checks: -1,
+                files: -1,
                 mergeable: "unknown".into(),
+                initial: if row.author.is_empty() {
+                    "".into()
+                } else {
+                    initial(&row.author)
+                },
                 ..Default::default()
             });
+            hub.set_pr(row);
         }
     }
+    hub.set_pr_loading(cached.as_ref().is_none_or(|c| c.talk.is_none()));
+    hub.set_pr_rest_loading(cached.as_ref().is_none_or(|c| c.rest.is_none()));
     let epoch_id = bump();
     // The checks need the head commit, which comes with the detail.
     let (sha_tx, sha_rx) = std::sync::mpsc::channel::<String>();
@@ -1940,10 +1996,15 @@ fn open_pr(ctx: &Ctx, n: u64) {
         },
         move |ui, r| match r {
             Ok((p, talk)) => {
+                ui.global::<Hub>().set_pr_loading(false);
                 show_pr_talk(ui, &p, &talk);
                 PAGES.with(|c| c.borrow_mut().pulls.entry(k1).or_default().talk = Some((p, talk)));
             }
-            Err(e) => ui.global::<Hub>().set_error(err_text(&e)),
+            Err(e) => {
+                let hub = ui.global::<Hub>();
+                hub.set_pr_loading(false);
+                hub.set_error(err_text(&e));
+            }
         },
     );
     // Everything the header counts and the other tabs list, so they open without waiting.
@@ -1968,6 +2029,7 @@ fn open_pr(ctx: &Ctx, n: u64) {
             }))
         },
         move |ui, r| {
+            ui.global::<Hub>().set_pr_rest_loading(false);
             if let Ok(rest) = r {
                 show_pr_rest(ui, &rest);
                 PAGES.with(|c| c.borrow_mut().pulls.entry(key).or_default().rest = Some(rest));
@@ -2078,10 +2140,22 @@ fn open_issue(ctx: &Ctx, n: u64) {
     HS.with(|h| h.borrow_mut().issue = n);
     let key = page_key(&t, n);
     match PAGES.with(|c| c.borrow().issues.get(&key).cloned()) {
-        Some((i, talk)) => show_issue(&ui, &i, &talk),
+        Some((i, talk)) => {
+            hub.set_issue_loading(false);
+            show_issue(&ui, &i, &talk);
+        }
         None => {
+            hub.set_issue_loading(true);
             hub.set_issue_posts(model(vec![]));
             hub.set_issue_body(model(vec![]));
+            hub.set_issue_created("".into());
+            let row = known_row(&ui, &t, n, false);
+            hub.set_issue_initial(if row.author.is_empty() {
+                "".into()
+            } else {
+                initial(&row.author)
+            });
+            hub.set_issue(row);
         }
     }
     let epoch_id = bump();
@@ -2102,10 +2176,15 @@ fn open_issue(ctx: &Ctx, n: u64) {
         },
         move |ui, r| match r {
             Ok((i, talk)) => {
+                ui.global::<Hub>().set_issue_loading(false);
                 show_issue(ui, &i, &talk);
                 PAGES.with(|c| c.borrow_mut().issues.insert(key, (i, talk)));
             }
-            Err(e) => ui.global::<Hub>().set_error(err_text(&e)),
+            Err(e) => {
+                let hub = ui.global::<Hub>();
+                hub.set_issue_loading(false);
+                hub.set_error(err_text(&e));
+            }
         },
     );
 }

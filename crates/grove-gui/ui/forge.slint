@@ -3,7 +3,7 @@
 // from Rust through the `Hub` global; the components only lay it out and report clicks.
 
 import { Button, CheckBox, ComboBox, LineEdit, Palette, ScrollView, TextEdit } from "std-widgets.slint";
-import { Out, Tone, Theme, Card, Badge, H1, Muted, Term, Icon, GhButton, StatusMark } from "common.slint";
+import { Out, Tone, Theme, Card, Badge, H1, Muted, Term, Icon, GhButton, StatusMark, Skeleton, SkeletonLines } from "common.slint";
 
 export struct MdLine {
     kind: string,
@@ -287,6 +287,12 @@ export global Hub {
     in property <string> pr-branches;
     in property <[MdLine]> pr-body;
     in property <[Post]> pr-posts;
+    // The pull request on screen is being read: its conversation, and its commits, files and
+    // checks (placeholders instead of empty boxes until they arrive).
+    in property <bool> pr-loading;
+    in property <bool> pr-rest-loading;
+    // The issue on screen is being read.
+    in property <bool> issue-loading;
     in property <[CheckRow]> pr-checks;
     in property <[FileView]> pr-files;
     in property <[CommitRow]> pr-commits;
@@ -1061,6 +1067,8 @@ component CommentBox inherits HorizontalLayout {
     in property <[MdLine]> lines;
     in property <string> empty: "No description provided.";
     in property <bool> highlight;
+    // The text is still being read: placeholder lines instead of `empty`.
+    in property <bool> loading;
     spacing: 12px;
     VerticalLayout {
         alignment: start;
@@ -1090,6 +1098,13 @@ component CommentBox inherits HorizontalLayout {
                     padding-left: 16px;
                     padding-right: 16px;
                     spacing: 5px;
+                    if root.loading && root.author == "": VerticalLayout {
+                        alignment: center;
+                        Skeleton {
+                            width: 90px;
+                            height: 12px;
+                        }
+                    }
                     Text {
                         text: root.author;
                         font-weight: 600;
@@ -1109,7 +1124,8 @@ component CommentBox inherits HorizontalLayout {
 
             VerticalLayout {
                 padding: 16px;
-                if root.lines.length == 0: Text {
+                if root.loading && root.lines.length == 0: SkeletonLines { }
+                if !root.loading && root.lines.length == 0: Text {
                     text: root.empty;
                     color: Theme.muted;
                     font-italic: true;
@@ -1960,7 +1976,8 @@ export component RepoView inherits VerticalLayout {
         color: Theme.closed;
         overflow: elide;
     }
-    if Hub.loading: Muted {
+    // Pull request and issue pages show placeholders of their own.
+    if Hub.loading && !(Hub.tab == "pulls" && Hub.pr-open) && !(Hub.tab == "issues" && Hub.issue-open): Muted {
         text: "Loading…";
     }
 
@@ -2577,6 +2594,13 @@ export component RepoView inherits VerticalLayout {
         // title and state line
         HorizontalLayout {
             spacing: 10px;
+            if Hub.pr.title == "" && Hub.pr-loading: VerticalLayout {
+                alignment: center;
+                Skeleton {
+                    width: 360px;
+                    height: 22px;
+                }
+            }
             Text {
                 text: Hub.pr.title;
                 font-size: 26px;
@@ -2626,26 +2650,33 @@ export component RepoView inherits VerticalLayout {
                 vertical-alignment: center;
             }
 
-            Text {
+            if Hub.pr-info.base == "": VerticalLayout {
+                alignment: center;
+                Skeleton {
+                    width: 280px;
+                    height: 14px;
+                }
+            }
+            if Hub.pr-info.base != "": Text {
                 text: (Hub.pr.state == "merged" ? "merged " : "wants to merge ") + (Hub.pr-info.commits >= 0 ? Hub.pr-info.commits + (Hub.pr-info.commits == 1 ? " commit" : " commits") + " " : "") + "into";
                 color: Theme.muted;
                 vertical-alignment: center;
             }
 
-            VerticalLayout {
+            if Hub.pr-info.base != "": VerticalLayout {
                 alignment: center;
                 BranchPill {
                     text: Hub.pr-info.base;
                 }
             }
 
-            Text {
+            if Hub.pr-info.base != "": Text {
                 text: "from";
                 color: Theme.muted;
                 vertical-alignment: center;
             }
 
-            VerticalLayout {
+            if Hub.pr-info.base != "": VerticalLayout {
                 alignment: center;
                 BranchPill {
                     text: Hub.pr-info.head;
@@ -2701,14 +2732,15 @@ export component RepoView inherits VerticalLayout {
                 date: Hub.pr-info.created;
                 lines: Hub.pr-body;
                 highlight: true;
+                loading: Hub.pr-loading;
             }
 
             Posts {
                 posts: Hub.pr-posts;
             }
 
-            // merge box
-            if Hub.pr.state == "open": HorizontalLayout {
+            // merge box (once the forge said whether it can be merged)
+            if Hub.pr.state == "open" && !Hub.pr-loading && Hub.pr-info.base != "": HorizontalLayout {
                 spacing: 12px;
                 VerticalLayout {
                     alignment: start;
@@ -2743,7 +2775,7 @@ export component RepoView inherits VerticalLayout {
                                 padding: 16px;
                                 spacing: 14px;
                                 StatusMark {
-                                    state: Hub.pr-info.checks == 0 ? "neutral" : Hub.pr-info.checks-failed > 0 ? "bad" : Hub.pr-info.checks-pending > 0 ? "pending" : "ok";
+                                    state: Hub.pr-rest-loading ? "pending" : Hub.pr-info.checks == 0 ? "neutral" : Hub.pr-info.checks-failed > 0 ? "bad" : Hub.pr-info.checks-pending > 0 ? "pending" : "ok";
                                 }
 
                                 VerticalLayout {
@@ -2751,14 +2783,14 @@ export component RepoView inherits VerticalLayout {
                                     spacing: 2px;
                                     alignment: center;
                                     Text {
-                                        text: Hub.pr-info.checks == 0 ? "No checks reported" : Hub.pr-info.checks-failed > 0 ? "Some checks were not successful" : Hub.pr-info.checks-pending > 0 ? "Some checks haven't completed yet" : "All checks have passed";
+                                        text: Hub.pr-rest-loading ? "Reading checks…" : Hub.pr-info.checks == 0 ? "No checks reported" : Hub.pr-info.checks-failed > 0 ? "Some checks were not successful" : Hub.pr-info.checks-pending > 0 ? "Some checks haven't completed yet" : "All checks have passed";
                                         font-weight: 600;
                                         font-size: 15px;
                                         color: Theme.fg;
                                     }
 
                                     Text {
-                                        text: Hub.pr-info.checks == 0 ? "The forge reports no checks for the head commit." : Hub.pr-info.checks-ok + " successful" + (Hub.pr-info.checks-failed > 0 ? ", " + Hub.pr-info.checks-failed + " failing" : "") + (Hub.pr-info.checks-pending > 0 ? ", " + Hub.pr-info.checks-pending + " in progress" : "") + (Hub.pr-info.checks == 1 ? " check" : " checks");
+                                        text: Hub.pr-rest-loading ? "Asking the forge about the head commit." : Hub.pr-info.checks == 0 ? "The forge reports no checks for the head commit." : Hub.pr-info.checks-ok + " successful" + (Hub.pr-info.checks-failed > 0 ? ", " + Hub.pr-info.checks-failed + " failing" : "") + (Hub.pr-info.checks-pending > 0 ? ", " + Hub.pr-info.checks-pending + " in progress" : "") + (Hub.pr-info.checks == 1 ? " check" : " checks");
                                         color: Theme.muted;
                                     }
                                 }
@@ -2918,9 +2950,18 @@ export component RepoView inherits VerticalLayout {
                     }
                 }
             }
-            Composer {
+            if !Hub.pr-loading: Composer {
                 pull: true;
                 state: Hub.pr.state == "merged" ? "merged" : Hub.pr.state;
+            }
+        }
+        if Hub.pr-tab != "conversation" && Hub.pr-tab != "checks" && Hub.pr-rest-loading && Hub.pr-files.length == 0 && Hub.pr-commits.length == 0: ListFrame {
+            Rectangle {
+                height: 80px;
+                Text {
+                    text: "Loading…";
+                    color: Theme.muted;
+                }
             }
         }
         if Hub.pr-tab == "files": Diffs {
@@ -2936,7 +2977,7 @@ export component RepoView inherits VerticalLayout {
             if Hub.pr-checks.length == 0: Rectangle {
                 height: 80px;
                 Text {
-                    text: "No checks reported for the head commit.";
+                    text: Hub.pr-rest-loading ? "Loading…" : "No checks reported for the head commit.";
                     color: Theme.muted;
                 }
             }
@@ -3110,6 +3151,13 @@ export component RepoView inherits VerticalLayout {
 
         HorizontalLayout {
             spacing: 10px;
+            if Hub.issue.title == "" && Hub.issue-loading: VerticalLayout {
+                alignment: center;
+                Skeleton {
+                    width: 360px;
+                    height: 22px;
+                }
+            }
             Text {
                 text: Hub.issue.title;
                 font-size: 26px;
@@ -3158,7 +3206,14 @@ export component RepoView inherits VerticalLayout {
                 vertical-alignment: center;
             }
 
-            Text {
+            if Hub.issue-loading && Hub.issue-created == "": VerticalLayout {
+                alignment: center;
+                Skeleton {
+                    width: 240px;
+                    height: 14px;
+                }
+            }
+            if !Hub.issue-loading || Hub.issue-created != "": Text {
                 text: "opened this issue " + Hub.issue-created + " · updated " + Hub.issue.updated + (Hub.issue.meta != "" ? " · " + Hub.issue.meta : "");
                 color: Theme.muted;
                 vertical-alignment: center;
@@ -3177,13 +3232,14 @@ export component RepoView inherits VerticalLayout {
             date: Hub.issue-created;
             lines: Hub.issue-body;
             highlight: true;
+            loading: Hub.issue-loading;
         }
 
         Posts {
             posts: Hub.issue-posts;
         }
 
-        Composer {
+        if !Hub.issue-loading: Composer {
             pull: false;
             state: Hub.issue.state;
         }

@@ -76,6 +76,22 @@ Pages read during the session are kept in memory (`PAGES`): reopening one shows 
 while it is read again. A write on the item drops its cached page; a config change or login
 drops them all.
 
+## Loading states
+
+While a pull request or issue is read for the first time, its page no longer shows the previous
+one or empty boxes ("No description provided.", blank branch pills, a merge box saying "No
+checks reported"):
+
+- the header takes the title, author and state from the row that was clicked (open list or
+  inbox); `open_repo` clears the lists so another repository's row never stands in;
+- pulsing placeholders (`Skeleton`, `SkeletonLines` in `common.slint`) stand for the title, the
+  branch line, the author and the description until the forge answers (`Hub.pr-loading`,
+  `Hub.issue-loading`);
+- the merge box and the comment composer wait for the conversation; the checks line says
+  "Reading checks…" and the Commits and Files tabs "Loading…" until the rest arrives
+  (`Hub.pr-rest-loading`);
+- the screen-wide "Loading…" line is left out on these pages, so nothing shifts when it ends.
+
 ## Checked
 
 - Unit tests: local clone reads (branches, remote-tracking first, tree, files, last commit,
@@ -85,6 +101,10 @@ drops them all.
   pull request with commits, review, comments, statuses and diff, issues) and this
   repository's bare clone: the Code tab with and without the About sidebar, the pull request
   list and page with the merge box, the issue page, at 1000 px and 1440 px wide.
+
+- The GUI under Xvfb against a Gitea-like mock answering every pull request and issue request
+  after 1.5 s: the five pull request requests start together, the conversation shows at 1.5 s
+  and the commits, files and checks at 3 s (9 s before); placeholders show meanwhile.
 
 ## Not verified
 
