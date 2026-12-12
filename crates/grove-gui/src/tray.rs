@@ -1,5 +1,5 @@
-//! StatusNotifierItem tray (ksni). Icons are drawn in code, one per state, so no image decoder
-//! is needed.
+//! StatusNotifierItem tray (ksni). The icon is the Grove logo (`assets/grove.svg`) drawn in
+//! code, with a coloured badge per state, so no image decoder is needed.
 
 use crate::model::{Aggregate, TrayState};
 use ksni::blocking::{Handle, TrayMethods};
@@ -86,7 +86,9 @@ impl ksni::Tray for GroveTray {
 
     fn tool_tip(&self) -> ToolTip {
         ToolTip {
-            title: format!("Grove: {}", self.agg.text),
+            title: "Grove".into(),
+            description: self.agg.text.clone(),
+            icon_pixmap: icons(TrayState::Ok),
             ..Default::default()
         }
     }
@@ -147,6 +149,93 @@ fn seg(px: f32, py: f32, a: (f32, f32), b: (f32, f32), half: f32) -> bool {
     (px - cx).hypot(py - cy) <= half
 }
 
+/// Cubic Bezier stroke, approximated by line segments.
+fn curve(px: f32, py: f32, p: [(f32, f32); 4], half: f32) -> bool {
+    const N: usize = 12;
+    let at = |t: f32| {
+        let u = 1.0 - t;
+        let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+        (
+            a * p[0].0 + b * p[1].0 + c * p[2].0 + d * p[3].0,
+            a * p[0].1 + b * p[1].1 + c * p[2].1 + d * p[3].1,
+        )
+    };
+    (0..N).any(|i| {
+        seg(
+            px,
+            py,
+            at(i as f32 / N as f32),
+            at((i + 1) as f32 / N as f32),
+            half,
+        )
+    })
+}
+
+fn lerp(a: [u8; 3], b: [u8; 3], t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    [0, 1, 2].map(|i| a[i] as f32 + (b[i] as f32 - a[i] as f32) * t)
+}
+
+/// The logo of `assets/grove.svg` (a tree drawn as a git graph) at a point of its 256x256 box:
+/// colour, or `None` outside the rounded square.
+fn logo(x: f32, y: f32) -> Option<[f32; 3]> {
+    const LIGHT: [u8; 3] = [0xe9, 0xff, 0xf2];
+    const DARK: [u8; 3] = [0x0e, 0x3d, 0x27];
+    // Rounded square 8..248 with radius 56.
+    let (qx, qy) = ((x - 128.0).abs() - 64.0, (y - 128.0).abs() - 64.0);
+    if qx.max(0.0).hypot(qy.max(0.0)) > 56.0 {
+        return None;
+    }
+    // Canopy: commits with a dark outline over everything else.
+    for (cx, cy, r) in [
+        (128.0, 70.0, 26.0),
+        (82.0, 100.0, 20.0),
+        (174.0, 86.0, 20.0),
+    ] {
+        let d = (x - cx).hypot(y - cy);
+        if d <= r - 3.0 {
+            return Some(lerp(
+                [0xb6, 0xf5, 0xcf],
+                [0x5f, 0xd9, 0x9a],
+                (y - cy + r) / (2.0 * r),
+            ));
+        }
+        if d <= r + 3.0 {
+            return Some(DARK.map(f32::from));
+        }
+    }
+    let branches = seg(x, y, (128.0, 212.0), (128.0, 92.0), 7.0)
+        || curve(
+            x,
+            y,
+            [(128.0, 170.0), (128.0, 140.0), (82.0, 142.0), (82.0, 112.0)],
+            7.0,
+        )
+        || curve(
+            x,
+            y,
+            [
+                (128.0, 148.0),
+                (128.0, 120.0),
+                (174.0, 124.0),
+                (174.0, 96.0),
+            ],
+            7.0,
+        );
+    if branches {
+        return Some(LIGHT.map(f32::from));
+    }
+    let bg = lerp([0x1f, 0x7a, 0x4d], DARK, y / 256.0);
+    if seg(x, y, (92.0, 212.0), (164.0, 212.0), 5.0) {
+        // Roots at 55% opacity.
+        return Some([0, 1, 2].map(|i| bg[i] + (LIGHT[i] as f32 - bg[i]) * 0.55));
+    }
+    Some(bg)
+}
+
+/// State badge in the lower right corner of the 32x32 box.
+const BADGE: (f32, f32, f32) = (24.5, 24.5, 7.5);
+
 /// Glyph in a 32x32 box, white on the coloured disc.
 fn glyph(s: TrayState, x: f32, y: f32) -> bool {
     match s {
@@ -174,31 +263,53 @@ fn glyph(s: TrayState, x: f32, y: f32) -> bool {
     }
 }
 
+/// Colour at a point of the 32x32 box, or `None` when transparent. `Ok` is the bare logo; other
+/// states put a coloured badge with their glyph over its corner, cut out of the logo by a ring.
+fn paint(s: TrayState, x: f32, y: f32) -> Option<[f32; 3]> {
+    if s != TrayState::Ok {
+        let (bx, by, br) = BADGE;
+        let d = (x - bx).hypot(y - by);
+        if d <= br {
+            // Map the badge onto the 32x32 glyph box (disc of radius 15 around 16,16).
+            let k = 15.0 / br;
+            if glyph(s, 16.0 + (x - bx) * k, 16.0 + (y - by) * k) {
+                return Some([255.0; 3]);
+            }
+            return Some(colour(s).map(f32::from));
+        }
+        if d <= br + 1.2 {
+            return None;
+        }
+    }
+    logo(x * 8.0, y * 8.0)
+}
+
 /// ARGB32 (network byte order) pixmap of `size` x `size`, 3x3 supersampled.
 pub fn render(s: TrayState, size: u32) -> Icon {
-    let [r, g, b] = colour(s);
     let scale = 32.0 / size as f32;
     let mut data = Vec::with_capacity((size * size * 4) as usize);
     for py in 0..size {
         for px in 0..size {
-            let (mut disc, mut mark) = (0u32, 0u32);
+            let (mut n, mut sum) = (0u32, [0.0f32; 3]);
             for sy in 0..3 {
                 for sx in 0..3 {
                     let x = (px as f32 + (sx as f32 + 0.5) / 3.0) * scale;
                     let y = (py as f32 + (sy as f32 + 0.5) / 3.0) * scale;
-                    if (x - 16.0).hypot(y - 16.0) <= 15.0 {
-                        disc += 1;
-                        if glyph(s, x, y) {
-                            mark += 1;
-                        }
+                    if let Some(c) = paint(s, x, y) {
+                        n += 1;
+                        (0..3).for_each(|i| sum[i] += c[i]);
                     }
                 }
             }
-            let a = (disc * 255 / 9) as u8;
-            // Blend the white glyph over the disc colour by its share of the covered samples.
-            let w = (mark * 255).checked_div(disc).unwrap_or(0);
-            let mix = |c: u8| ((c as u32 * (255 - w) + 255 * w) / 255) as u8;
-            data.extend_from_slice(&[a, mix(r), mix(g), mix(b)]);
+            let a = (n * 255 / 9) as u8;
+            let c = |i: usize| {
+                if n == 0 {
+                    0
+                } else {
+                    (sum[i] / n as f32).round() as u8
+                }
+            };
+            data.extend_from_slice(&[a, c(0), c(1), c(2)]);
         }
     }
     Icon {
@@ -242,14 +353,33 @@ mod tests {
     }
 
     #[test]
-    fn glyph_is_drawn_in_white() {
+    fn badge_glyph_is_drawn_in_white() {
+        let white = |s| {
+            render(s, 64)
+                .data
+                .chunks(4)
+                .filter(|p| p[0] == 255 && p[1] == 255 && p[2] == 255 && p[3] == 255)
+                .count()
+        };
+        assert_eq!(white(TrayState::Ok), 0);
+        for s in &ALL[1..] {
+            assert!(white(*s) > 20, "{s:?}: {}", white(*s));
+        }
+    }
+
+    #[test]
+    fn ok_is_the_logo() {
         let ok = render(TrayState::Ok, 32);
-        let white = ok
-            .data
-            .chunks(4)
-            .filter(|p| p[0] == 255 && p[1] == 255 && p[2] == 255)
-            .count();
-        assert!(white > 20, "{white}");
+        let px = |x: usize, y: usize| &ok.data[(y * 32 + x) * 4..][..4];
+        // Background green in the lower left, light trunk in the middle.
+        let bg = px(4, 20);
+        assert_eq!(bg[0], 255);
+        assert!(bg[2] > bg[1] && bg[2] > bg[3], "{bg:?}");
+        let trunk = px(16, 20);
+        assert!(
+            trunk[1] > 200 && trunk[2] > 200 && trunk[3] > 200,
+            "{trunk:?}"
+        );
     }
 
     #[test]

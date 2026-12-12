@@ -11,7 +11,7 @@ exactly as before.
 |---|---|
 | Daemon IPC + allow-listed CLI calls + config (formerly `grove-bridge`) | `src/bridge.rs` |
 | Pure logic: status -> aggregate/tray state, formatting, `grove import` listing parser, settings summary | `src/model.rs` |
-| Tray (ksni), icons drawn in code per state | `src/tray.rs` |
+| Tray (ksni): the Grove logo drawn in code, with a state badge; tooltip "Grove" + state text | `src/tray.rs` |
 | Single instance (Unix socket) | `src/instance.rs` |
 | Window, callbacks, worker threads | `src/main.rs`, `ui/app.slint` |
 
@@ -24,7 +24,7 @@ window open, 30 s hidden. Daemon events are coalesced (at most one status refres
 aggregate changes; pixmaps are rendered once per state) and notifications, and nothing is sent to
 the UI thread. Log, config and models are fetched when the window opens. No Slint timers run while idle.
 
-Tray states: ok, syncing, attention (diverged, error, `ahead`, `behinddirty`; also sets the item to `NeedsAttention`), paused, daemon offline.
+Tray states (ok shows the bare logo, the others a coloured badge in its corner): ok, syncing, attention (diverged, error, `ahead`, `behinddirty`; also sets the item to `NeedsAttention`), paused, daemon offline.
 Menu: Open, Sync now, Pause/Resume, Quit; left click opens the window. Closing the window hides it;
 Quit exits. If no StatusNotifier host exists, closing the window quits. A transition into
 `Diverged`/`Error` shows a toast when the window is open and calls `notify-send` (best effort) when hidden.
