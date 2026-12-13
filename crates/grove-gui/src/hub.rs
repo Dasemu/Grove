@@ -805,6 +805,7 @@ fn inbox_rows(
                 number: i.number as i32,
                 title: i.title.clone().into(),
                 is_pull: i.is_pull,
+                draft: i.draft,
                 author: i.author.clone().into(),
                 updated: ago(&i.updated_at).into(),
                 reason: i.reason.clone().into(),
@@ -1700,9 +1701,6 @@ fn plural(n: u64, word: &str) -> String {
 
 fn pull_row(p: &forge::Pull) -> ItemRow {
     let mut meta = format!("{} → {}", p.head, p.base);
-    if p.draft {
-        meta.push_str(" · draft");
-    }
     if p.comments > 0 {
         meta.push_str(&format!(" · {}", plural(p.comments, "comment")));
     }
@@ -1711,6 +1709,7 @@ fn pull_row(p: &forge::Pull) -> ItemRow {
         title: p.title.clone().into(),
         author: p.author.clone().into(),
         state: p.state.clone().into(),
+        draft: p.draft,
         updated: ago(&p.updated_at).into(),
         meta: meta.into(),
         url: p.url.clone().into(),
@@ -1733,6 +1732,7 @@ fn issue_row(i: &forge::Issue) -> ItemRow {
         title: i.title.clone().into(),
         author: i.author.clone().into(),
         state: i.state.clone().into(),
+        draft: false,
         updated: ago(&i.updated_at).into(),
         meta: meta.join(" · ").into(),
         url: i.url.clone().into(),
@@ -1905,6 +1905,7 @@ fn known_row(ui: &MainWindow, t: &Target, n: u64, pull: bool) -> ItemRow {
                 title: i.title.clone().into(),
                 author: i.author.clone().into(),
                 state: "open".into(),
+                draft: i.draft,
                 updated: ago(&i.updated_at).into(),
                 url: i.url.clone().into(),
                 ..Default::default()
@@ -2321,6 +2322,17 @@ fn write(
     work: impl FnOnce(&Config, &Target) -> anyhow::Result<()> + Send + 'static,
     after: impl FnOnce(&Ctx) + Send + 'static,
 ) {
+    write_or(ctx, ok_msg, work, after, |_| {});
+}
+
+/// [`write`], with `failed` run when the forge refuses (to undo an optimistic change).
+fn write_or(
+    ctx: &Ctx,
+    ok_msg: &'static str,
+    work: impl FnOnce(&Config, &Target) -> anyhow::Result<()> + Send + 'static,
+    after: impl FnOnce(&Ctx) + Send + 'static,
+    failed: impl FnOnce(&Ctx) + Send + 'static,
+) {
     let Some(t) = target() else { return };
     let c2 = ctx.clone();
     bg(
@@ -2357,6 +2369,7 @@ fn write(
                         ok: false,
                     });
                     toast(ui, msg.lines().next().unwrap_or("failed"), true);
+                    failed(&c2);
                 }
             }
         },
@@ -2395,6 +2408,58 @@ fn after_write(ui: &MainWindow, n: u64, pull: bool, closed: bool) {
         }
     }
     set_projects(ui);
+}
+
+/// Shows pull request `n` of the open repository as a draft or ready for review: its page (when
+/// on screen), its row in the list and its inbox entry.
+fn show_draft(ui: &MainWindow, n: u64, draft: bool) {
+    let Some(t) = target() else { return };
+    let hub = ui.global::<Hub>();
+    if current_item(ui) == Some((n, true)) {
+        let mut info = hub.get_pr_info();
+        info.draft = draft;
+        hub.set_pr_info(info);
+        let mut pr = hub.get_pr();
+        pr.draft = draft;
+        hub.set_pr(pr);
+    }
+    let rows = hub.get_pulls();
+    if rows
+        .iter()
+        .any(|r| r.number as u64 == n && r.draft != draft)
+    {
+        hub.set_pulls(model(
+            rows.iter()
+                .map(|mut r| {
+                    if r.number as u64 == n {
+                        r.draft = draft;
+                    }
+                    r
+                })
+                .collect(),
+        ));
+    }
+    HS.with(|h| {
+        for (i, pid, _) in h.borrow_mut().inbox.iter_mut() {
+            if i.number == n
+                && i.is_pull
+                && *pid == t.pid
+                && i.owner.eq_ignore_ascii_case(&t.owner)
+                && i.repo.eq_ignore_ascii_case(&t.name)
+            {
+                i.draft = draft;
+            }
+        }
+    });
+}
+
+/// The number of the pull request on screen, if one is.
+fn current_pr(ctx: &Ctx) -> Option<u64> {
+    let ui = ctx.weak.upgrade()?;
+    match current_item(&ui) {
+        Some((n, true)) => Some(n),
+        _ => None,
+    }
 }
 
 /// The pull request or issue on screen: (number, is a pull request).
@@ -3134,6 +3199,48 @@ pub fn wire(ui: &MainWindow, ctx: &Ctx, config_path: Option<PathBuf>) {
             move |c| {
                 written(c, n, pull, !open);
                 reopen_item(c, n, pull);
+            },
+        );
+    });
+    let c = ctx.clone();
+    hub.on_set_draft(move |draft| {
+        let Some(ui) = c.weak.upgrade() else { return };
+        let Some((n, true)) = current_item(&ui) else {
+            return;
+        };
+        let hub = ui.global::<Hub>();
+        if hub.get_draft_busy() {
+            return;
+        }
+        // Optimistic: the page shows the new state at once, and a refusal puts the old one back.
+        show_draft(&ui, n, draft);
+        hub.set_draft_busy(true);
+        write_or(
+            &c,
+            if draft {
+                "Converted to draft"
+            } else {
+                "Marked ready for review"
+            },
+            move |cfg, t| {
+                Ok(conn(cfg, &t.pid)?
+                    .client
+                    .set_draft(&t.owner, &t.name, n, draft)?)
+            },
+            move |c| {
+                if let Some(ui) = c.weak.upgrade() {
+                    ui.global::<Hub>().set_draft_busy(false);
+                }
+                written(c, n, true, false);
+                if current_pr(c) == Some(n) {
+                    open_pr(c, n);
+                }
+            },
+            move |c| {
+                if let Some(ui) = c.weak.upgrade() {
+                    ui.global::<Hub>().set_draft_busy(false);
+                    show_draft(&ui, n, !draft);
+                }
             },
         );
     });

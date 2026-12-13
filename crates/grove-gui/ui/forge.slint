@@ -33,6 +33,7 @@ export struct InboxRow {
     number: int,
     title: string,
     is-pull: bool,
+    draft: bool,
     author: string,
     updated: string,
     reason: string,
@@ -44,6 +45,8 @@ export struct ItemRow {
     title: string,
     author: string,
     state: string,
+    // An open pull request that is a draft.
+    draft: bool,
     updated: string,
     meta: string,
     url: string,
@@ -267,6 +270,8 @@ export global Hub {
     in property <int> open-pulls: -1;
     in property <PrInfo> pr-info;
     in-out property <bool> merge-confirm;
+    // A draft / ready for review change of the pull request on screen is on its way.
+    in property <bool> draft-busy;
     in-out property <int> merge-method;
     in property <[GraphRow]> graph;
     in property <[GraphLabel]> graph-labels;
@@ -360,6 +365,7 @@ export global Hub {
     callback review(string, string);
     callback merge(string);
     callback set-state(bool);
+    callback set-draft(bool);
     callback create-pr(string, string, string, string);
     callback create-issue(string, string);
     callback local-wt-changed(string);
@@ -716,8 +722,8 @@ component InboxLine inherits Rectangle {
         padding: 6px;
         spacing: 8px;
         Badge {
-            text: i.is-pull ? "PR" : "Issue";
-            key: i.is-pull ? "synced" : "warn";
+            text: i.draft ? "Draft PR" : i.is-pull ? "PR" : "Issue";
+            key: i.draft ? "muted" : i.is-pull ? "synced" : "warn";
         }
 
         VerticalLayout {
@@ -773,20 +779,31 @@ component ItemLine inherits Rectangle {
             alignment: start;
             padding-top: 2px;
             Icon {
-                kind: it.state == "merged" ? "merged" : root.pull ? "pull" : it.state == "open" ? "issue" : "check";
-                tint: it.state == "open" ? Theme.open : it.state == "merged" || !root.pull ? Theme.merged : Theme.closed;
+                kind: it.state == "merged" ? "merged" : root.pull && it.draft && it.state == "open" ? "pull-draft" : root.pull ? "pull" : it.state == "open" ? "issue" : "check";
+                tint: it.draft && it.state == "open" ? Theme.muted : it.state == "open" ? Theme.open : it.state == "merged" || !root.pull ? Theme.merged : Theme.closed;
             }
         }
 
         VerticalLayout {
             horizontal-stretch: 1;
             spacing: 4px;
-            Text {
-                text: it.title;
-                overflow: elide;
-                font-size: 15px;
-                font-weight: 600;
-                color: Theme.fg;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: it.title;
+                    overflow: elide;
+                    font-size: 15px;
+                    font-weight: 600;
+                    color: Theme.fg;
+                }
+
+                if it.draft && it.state == "open": VerticalLayout {
+                    alignment: center;
+                    Badge {
+                        text: "Draft";
+                        key: "muted";
+                    }
+                }
             }
 
             Text {
@@ -1348,20 +1365,31 @@ component DashRow inherits Rectangle {
             alignment: start;
             padding-top: 3px;
             Icon {
-                kind: i.is-pull ? "pull" : "issue";
-                tint: Theme.open;
+                kind: i.draft ? "pull-draft" : i.is-pull ? "pull" : "issue";
+                tint: i.draft ? Theme.muted : Theme.open;
             }
         }
 
         VerticalLayout {
             horizontal-stretch: 1;
             spacing: 3px;
-            Text {
-                text: i.title;
-                font-size: 15px;
-                font-weight: 600;
-                color: Theme.fg;
-                overflow: elide;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: i.title;
+                    font-size: 15px;
+                    font-weight: 600;
+                    color: Theme.fg;
+                    overflow: elide;
+                }
+
+                if i.draft: VerticalLayout {
+                    alignment: center;
+                    Badge {
+                        text: "Draft";
+                        key: "muted";
+                    }
+                }
             }
 
             Text {
@@ -2864,6 +2892,17 @@ export component RepoView inherits VerticalLayout {
                                     color: Theme.muted;
                                 }
                             }
+
+                            VerticalLayout {
+                                alignment: center;
+                                GhButton {
+                                    text: Hub.draft-busy ? "Saving…" : "Ready for review";
+                                    enabled: !Hub.draft-busy;
+                                    clicked => {
+                                        Hub.set-draft(false);
+                                    }
+                                }
+                            }
                         }
 
                         // merge action
@@ -2892,11 +2931,23 @@ export component RepoView inherits VerticalLayout {
                                     current-index <=> Hub.merge-method;
                                 }
                                 if !Hub.merge-confirm: Text {
-                                    text: Hub.pr-info.draft ? "Mark it ready for review on the forge first." : "";
+                                    text: Hub.pr-info.draft ? "Mark it ready for review first." : "";
                                     color: Theme.muted;
                                     vertical-alignment: center;
                                     overflow: elide;
                                     horizontal-stretch: 1;
+                                }
+                                if !Hub.merge-confirm && !Hub.pr-info.draft: Text {
+                                    text: "Still in progress?";
+                                    color: Theme.muted;
+                                    vertical-alignment: center;
+                                }
+                                if !Hub.merge-confirm && !Hub.pr-info.draft: GhButton {
+                                    text: Hub.draft-busy ? "Saving…" : "Convert to draft";
+                                    enabled: !Hub.draft-busy;
+                                    clicked => {
+                                        Hub.set-draft(true);
+                                    }
                                 }
                                 if Hub.merge-confirm: Text {
                                     text: ["Merge", "Squash and merge", "Rebase and merge"][Hub.merge-method] + " " + Hub.pr-info.head + " into " + Hub.pr-info.base + "?";
