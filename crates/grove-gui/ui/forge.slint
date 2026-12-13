@@ -270,8 +270,6 @@ export global Hub {
     in property <int> open-pulls: -1;
     in property <PrInfo> pr-info;
     in-out property <bool> merge-confirm;
-    // A draft / ready for review change of the pull request on screen is on its way.
-    in property <bool> draft-busy;
     in-out property <int> merge-method;
     in property <[GraphRow]> graph;
     in property <[GraphLabel]> graph-labels;
@@ -320,6 +318,13 @@ export global Hub {
     in-out property <string> new-pr-head;
     in-out property <bool> new-issue-form;
     in property <Out> action-out;
+    // The forge write in flight ("comment", "merge", "close", ...), or empty: its button shows
+    // progress and every write button waits until the forge answers.
+    in property <string> pending;
+    // The comment box's text, kept here so a failed write can put it back.
+    in-out property <string> comment-draft;
+    // Grove is asking the forge again whether the open pull request can be merged.
+    in property <bool> merge-polling;
 
     // ---- local changes ----
     in property <[string]> local-wts;
@@ -366,6 +371,7 @@ export global Hub {
     callback merge(string);
     callback set-state(bool);
     callback set-draft(bool);
+    callback recheck-merge();
     callback create-pr(string, string, string, string);
     callback create-issue(string, string);
     callback local-wt-changed(string);
@@ -1238,48 +1244,49 @@ component Composer inherits HorizontalLayout {
             body := TextEdit {
                 height: 110px;
                 placeholder-text: "Use Markdown to format your comment";
+                text <=> Hub.comment-draft;
             }
 
             HorizontalLayout {
                 spacing: 8px;
                 alignment: end;
                 if root.state == "open": GhButton {
-                    text: root.pull ? "Close pull request" : "Close issue";
+                    text: Hub.pending == "close" ? "Closing…" : root.pull ? "Close pull request" : "Close issue";
                     icon: root.pull ? "x" : "check";
                     kind: "danger";
+                    enabled: Hub.pending == "";
                     clicked => {
                         Hub.set-state(false);
                     }
                 }
                 if root.state == "closed": GhButton {
-                    text: root.pull ? "Reopen pull request" : "Reopen issue";
+                    text: Hub.pending == "reopen" ? "Reopening…" : root.pull ? "Reopen pull request" : "Reopen issue";
+                    enabled: Hub.pending == "";
                     clicked => {
                         Hub.set-state(true);
                     }
                 }
                 if root.pull && root.state == "open": GhButton {
-                    text: "Request changes";
-                    enabled: body.text != "";
+                    text: Hub.pending == "request-changes" ? "Submitting…" : "Request changes";
+                    enabled: body.text != "" && Hub.pending == "";
                     clicked => {
                         Hub.review("request-changes", body.text);
-                        body.text = "";
                     }
                 }
                 if root.pull && root.state == "open": GhButton {
-                    text: "Approve";
+                    text: Hub.pending == "approve" ? "Approving…" : "Approve";
                     icon: "check";
+                    enabled: Hub.pending == "";
                     clicked => {
                         Hub.review("approve", body.text);
-                        body.text = "";
                     }
                 }
                 GhButton {
-                    text: "Comment";
+                    text: Hub.pending == "comment" ? "Commenting…" : "Comment";
                     kind: "primary";
-                    enabled: body.text != "";
+                    enabled: body.text != "" && Hub.pending == "";
                     clicked => {
                         Hub.post-comment(body.text);
-                        body.text = "";
                     }
                 }
             }
@@ -2569,9 +2576,9 @@ export component RepoView inherits VerticalLayout {
                         }
 
                         GhButton {
-                            text: "Create pull request";
+                            text: Hub.pending == "create-pr" ? "Creating…" : "Create pull request";
                             kind: "primary";
-                            enabled: title.text != "" && head.current-value != base.current-value;
+                            enabled: title.text != "" && head.current-value != base.current-value && Hub.pending == "";
                             clicked => {
                                 Hub.create-pr(head.current-value, base.current-value, title.text, body.text);
                             }
@@ -2859,8 +2866,19 @@ export component RepoView inherits VerticalLayout {
                                 }
 
                                 Text {
-                                    text: Hub.pr-info.mergeable == "yes" ? "Merging can be performed automatically." : Hub.pr-info.mergeable == "no" ? "It has conflicts, or a branch rule is not met. Resolve them on the forge or locally." : "The forge has not computed this yet. Reopen the pull request in a moment.";
+                                    text: Hub.pr-info.mergeable == "yes" ? "Merging can be performed automatically." : Hub.pr-info.mergeable == "no" ? "It has conflicts, or a branch rule is not met. Resolve them on the forge or locally." : Hub.merge-polling ? "The forge is still working it out. Grove asks again every few seconds." : "The forge has not computed this yet.";
                                     color: Theme.muted;
+                                }
+                            }
+
+                            if Hub.pr-info.mergeable == "unknown" && !Hub.merge-polling: VerticalLayout {
+                                alignment: center;
+                                GhButton {
+                                    text: "Check again";
+                                    compact: true;
+                                    clicked => {
+                                        Hub.recheck-merge();
+                                    }
                                 }
                             }
                         }
@@ -2896,8 +2914,8 @@ export component RepoView inherits VerticalLayout {
                             VerticalLayout {
                                 alignment: center;
                                 GhButton {
-                                    text: Hub.draft-busy ? "Saving…" : "Ready for review";
-                                    enabled: !Hub.draft-busy;
+                                    text: Hub.pending == "ready" || Hub.pending == "to-draft" ? "Saving…" : "Ready for review";
+                                    enabled: Hub.pending == "";
                                     clicked => {
                                         Hub.set-draft(false);
                                     }
@@ -2918,9 +2936,9 @@ export component RepoView inherits VerticalLayout {
                                 spacing: 10px;
                                 alignment: start;
                                 if !Hub.merge-confirm: GhButton {
-                                    text: ["Merge pull request", "Squash and merge", "Rebase and merge"][Hub.merge-method];
+                                    text: Hub.pending == "merge" ? "Merging…" : ["Merge pull request", "Squash and merge", "Rebase and merge"][Hub.merge-method];
                                     kind: "primary";
-                                    enabled: !Hub.pr-info.draft && Hub.pr-info.mergeable != "no";
+                                    enabled: !Hub.pr-info.draft && Hub.pr-info.mergeable != "no" && Hub.pending == "";
                                     clicked => {
                                         Hub.merge-confirm = true;
                                     }
@@ -2943,8 +2961,8 @@ export component RepoView inherits VerticalLayout {
                                     vertical-alignment: center;
                                 }
                                 if !Hub.merge-confirm && !Hub.pr-info.draft: GhButton {
-                                    text: Hub.draft-busy ? "Saving…" : "Convert to draft";
-                                    enabled: !Hub.draft-busy;
+                                    text: Hub.pending == "ready" || Hub.pending == "to-draft" ? "Saving…" : "Convert to draft";
+                                    enabled: Hub.pending == "";
                                     clicked => {
                                         Hub.set-draft(true);
                                     }
@@ -3155,9 +3173,9 @@ export component RepoView inherits VerticalLayout {
                     }
 
                     GhButton {
-                        text: "Submit new issue";
+                        text: Hub.pending == "create-issue" ? "Submitting…" : "Submit new issue";
                         kind: "primary";
-                        enabled: ititle.text != "";
+                        enabled: ititle.text != "" && Hub.pending == "";
                         clicked => {
                             Hub.create-issue(ititle.text, ibody.text);
                         }

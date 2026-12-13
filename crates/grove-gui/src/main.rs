@@ -174,17 +174,6 @@ thread_local! {
     });
 }
 
-thread_local! {
-    /// An action waiting for the confirmation dialog (set together with `confirm-text`).
-    static CONFIRM: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-}
-
-/// Runs `f` once the user accepts the confirmation dialog (the caller sets its text).
-fn ask_confirm(f: Box<dyn FnOnce()>) {
-    ST.with(|st| st.borrow_mut().pending = None);
-    CONFIRM.with(|c| *c.borrow_mut() = Some(f));
-}
-
 fn s(v: &Value, k: &str) -> String {
     v.get(k).and_then(Value::as_str).unwrap_or("").to_string()
 }
@@ -1069,7 +1058,6 @@ fn wire(ui: &MainWindow, ctx: &Ctx) {
         let w = ui.as_weak();
         move || {
             ST.with(|st| st.borrow_mut().pending = None);
-            CONFIRM.with(|c| c.borrow_mut().take());
             if let Some(ui) = w.upgrade() {
                 ui.set_confirm_text("".into());
             }
@@ -1080,10 +1068,6 @@ fn wire(ui: &MainWindow, ctx: &Ctx) {
         move || {
             let Some(ui) = c.weak.upgrade() else { return };
             ui.set_confirm_text("".into());
-            if let Some(f) = CONFIRM.with(|x| x.borrow_mut().take()) {
-                f();
-                return;
-            }
             let Some(args) = ST.with(|st| st.borrow_mut().pending.take()) else {
                 return;
             };
