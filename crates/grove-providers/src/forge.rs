@@ -59,6 +59,8 @@ pub struct Pull {
     /// `open`, `closed` or `merged`.
     pub state: String,
     pub draft: bool,
+    /// GitHub's GraphQL node id (empty on Gitea), for the mutations REST lacks.
+    pub node_id: String,
     pub author: String,
     pub head: String,
     pub head_sha: String,
@@ -163,6 +165,8 @@ pub struct InboxItem {
     pub number: u64,
     pub title: String,
     pub is_pull: bool,
+    /// A draft (work in progress) pull request.
+    pub draft: bool,
     pub author: String,
     pub updated_at: String,
     pub url: String,
@@ -500,7 +504,9 @@ impl Client {
             title: s(v, "title"),
             body: s(v, "body"),
             state,
-            draft: v["draft"].as_bool().unwrap_or(false),
+            draft: v["draft"].as_bool().unwrap_or(false)
+                || (self.flavor == Flavor::Gitea && wip_title(&s(v, "title"))),
+            node_id: s(v, "node_id"),
             author: login(&v["user"]),
             head: s(&v["head"], "ref"),
             head_sha: s(&v["head"], "sha"),
@@ -1047,6 +1053,64 @@ impl Client {
         )?;
         Ok(())
     }
+
+    /// Turns pull request `n` into a draft, or marks it ready for review. GitHub's REST API can't
+    /// do this, so it goes through GraphQL; Gitea and Forgejo derive drafts from a `WIP:` title
+    /// prefix, so the title is edited.
+    pub fn set_draft(&self, owner: &str, repo: &str, n: u64, draft: bool) -> Result<()> {
+        let p = self.pull_detail(owner, repo, n)?;
+        match self.flavor {
+            Flavor::GitHub => {
+                let m = if draft {
+                    "convertPullRequestToDraft"
+                } else {
+                    "markPullRequestReadyForReview"
+                };
+                let q = format!(
+                    "mutation($id: ID!) {{ {m}(input: {{pullRequestId: $id}}) {{ pullRequest {{ isDraft }} }} }}"
+                );
+                let v = self.graphql(&q, json!({ "id": p.node_id }))?;
+                if v["data"][m]["pullRequest"]["isDraft"].as_bool() != Some(draft) {
+                    return Err(Error::Other(format!("{m} did not change the pull request")));
+                }
+            }
+            Flavor::Gitea => {
+                let v = self.http.ok(
+                    "PATCH",
+                    &format!("{}/pulls/{n}", Self::rp(owner, repo)),
+                    Some(&json!({ "title": wip_retitle(&p.title, draft) })),
+                )?;
+                if self.pull(&v).draft != draft {
+                    return Err(Error::Other(
+                        "the forge still reports the old draft state (a custom WIP prefix?)".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A GitHub GraphQL request; GraphQL errors (answered with a 200) become [`Error::Api`].
+    fn graphql(&self, query: &str, variables: Value) -> Result<Value> {
+        // api.github.com/graphql, or <host>/api/graphql next to GHES's <host>/api/v3.
+        let ghes = self
+            .http
+            .base()
+            .strip_suffix("/v3")
+            .map(|b| self.http.rebased(b));
+        let v = ghes.as_ref().unwrap_or(&self.http).ok(
+            "POST",
+            "/graphql",
+            Some(&json!({ "query": query, "variables": variables })),
+        )?;
+        if let Some(e) = v["errors"].as_array().and_then(|e| e.first()) {
+            return Err(Error::Api {
+                status: 200,
+                message: e["message"].as_str().unwrap_or("GraphQL error").to_string(),
+            });
+        }
+        Ok(v)
+    }
 }
 
 fn commit(c: &Value) -> Commit {
@@ -1097,6 +1161,7 @@ fn github_inbox(i: &Value, why: &str) -> InboxItem {
         number: u(i, "number"),
         title: s(i, "title"),
         is_pull: !i["pull_request"].is_null(),
+        draft: i["draft"].as_bool().unwrap_or(false),
         author: login(&i["user"]),
         updated_at: s(i, "updated_at"),
         url: s(i, "html_url"),
@@ -1112,10 +1177,39 @@ fn gitea_inbox(i: &Value, why: &str) -> InboxItem {
         number: u(i, "number"),
         title: s(i, "title"),
         is_pull: !i["pull_request"].is_null(),
+        draft: !i["pull_request"].is_null()
+            && (i["pull_request"]["draft"].as_bool().unwrap_or(false) || wip_title(&s(i, "title"))),
         author: login(&i["user"]),
         updated_at: s(i, "updated_at"),
         url: s(i, "html_url"),
         reason: why.to_string(),
+    }
+}
+
+/// Gitea's default work-in-progress title prefixes (`WORK_IN_PROGRESS_PREFIXES`); a pull request
+/// whose title starts with one is a draft there.
+const WIP_PREFIXES: [&str; 2] = ["WIP:", "[WIP]"];
+
+fn wip_prefix_len(title: &str) -> Option<usize> {
+    WIP_PREFIXES.iter().find_map(|p| {
+        title
+            .get(..p.len())
+            .filter(|h| h.eq_ignore_ascii_case(p))
+            .map(|_| p.len())
+    })
+}
+
+fn wip_title(title: &str) -> bool {
+    wip_prefix_len(title).is_some()
+}
+
+/// The title of a pull request turned into (`draft`) or out of a Gitea draft.
+fn wip_retitle(title: &str, draft: bool) -> String {
+    match (wip_prefix_len(title), draft) {
+        (Some(_), true) => title.to_string(),
+        (None, true) => format!("WIP: {title}"),
+        (Some(n), false) => title[n..].trim_start().to_string(),
+        (None, false) => title.to_string(),
     }
 }
 

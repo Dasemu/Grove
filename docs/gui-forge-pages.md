@@ -22,16 +22,23 @@ GUI side by side with GitHub and asked for the same clarity.
   instant and works offline; the forge is used when the repo is not here or the branch is not
   in the clone. Branches fall back to the clone when the forge cannot be reached.
 - **Pull requests**: a list box with Open / Closed / All toggles and rows with state icons
-  (open green, merged purple, closed red). The detail page has the big title with a muted
+  (open green, merged purple, closed red, drafts grey with a "Draft" badge, also on Home). The detail page has the big title with a muted
   `#n`, a state pill (Open, Draft, Merged, Closed), "author wants to merge N commits into
   `base` from `head`", tabs with counts (conversation, commits, checks, files changed) and the
   diff stat. The conversation is a timeline of comment boxes with avatars; approvals and
   change requests are event lines. The **merge box** reads like GitHub's: "All checks have
   passed / Some checks were not successful / haven't completed yet" (opens the Checks tab),
-  "No conflicts with base branch" or why it cannot be merged automatically, a draft notice,
+  "No conflicts with base branch" or why it cannot be merged automatically, a draft notice
+  with a "Ready for review" button (or "Still in progress? Convert to draft" on a ready one),
   and one green "Merge pull request" button with the method (merge commit, squash, rebase) in
   a menu next to it, confirmed in a second step. Commits, checks and changed files are read
   when the pull request opens, so the counters and tabs are ready.
+- **Draft toggle** (`Client::set_draft`): GitHub's REST API cannot change it, so it uses the
+  GraphQL mutations `convertPullRequestToDraft` / `markPullRequestReadyForReview` (by the pull
+  request's `node_id`; GHES at `<host>/api/graphql`). Gitea and Forgejo derive drafts from a
+  title prefix (default `WORK_IN_PROGRESS_PREFIXES`: `WIP:`, `[WIP]`), so the title gets or loses
+  `WIP: `; a custom prefix is reported as an error. The page, the list row and the Home entry
+  change at once and go back if the forge refuses.
 - **Issues**: the same list box, page header and comment timeline.
 - **Comment box**: avatar, "Add a comment", and the actions on the right (close or reopen,
   request changes, approve, comment).

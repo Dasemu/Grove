@@ -805,6 +805,7 @@ fn inbox_rows(
                 number: i.number as i32,
                 title: i.title.clone().into(),
                 is_pull: i.is_pull,
+                draft: i.draft,
                 author: i.author.clone().into(),
                 updated: ago(&i.updated_at).into(),
                 reason: i.reason.clone().into(),
@@ -1700,9 +1701,6 @@ fn plural(n: u64, word: &str) -> String {
 
 fn pull_row(p: &forge::Pull) -> ItemRow {
     let mut meta = format!("{} → {}", p.head, p.base);
-    if p.draft {
-        meta.push_str(" · draft");
-    }
     if p.comments > 0 {
         meta.push_str(&format!(" · {}", plural(p.comments, "comment")));
     }
@@ -1711,6 +1709,7 @@ fn pull_row(p: &forge::Pull) -> ItemRow {
         title: p.title.clone().into(),
         author: p.author.clone().into(),
         state: p.state.clone().into(),
+        draft: p.draft,
         updated: ago(&p.updated_at).into(),
         meta: meta.into(),
         url: p.url.clone().into(),
@@ -1733,6 +1732,7 @@ fn issue_row(i: &forge::Issue) -> ItemRow {
         title: i.title.clone().into(),
         author: i.author.clone().into(),
         state: i.state.clone().into(),
+        draft: false,
         updated: ago(&i.updated_at).into(),
         meta: meta.join(" · ").into(),
         url: i.url.clone().into(),
@@ -1990,6 +1990,7 @@ fn known_row(ui: &MainWindow, t: &Target, n: u64, pull: bool) -> ItemRow {
                 title: i.title.clone().into(),
                 author: i.author.clone().into(),
                 state: "open".into(),
+                draft: i.draft,
                 updated: ago(&i.updated_at).into(),
                 url: i.url.clone().into(),
                 ..Default::default()
@@ -2434,6 +2435,8 @@ enum Guess {
     },
     /// The item's new state: `open`, `closed` or `merged`.
     State(&'static str),
+    /// The pull request becomes a draft (`true`) or ready for review.
+    Draft(bool),
 }
 
 /// The screen and the cached page as they were before a [`Guess`], to put back on failure.
@@ -2445,6 +2448,8 @@ struct Undo {
     comments: i32,
     page: Option<PrData>,
     issue: Option<(forge::Issue, Vec<forge::Comment>)>,
+    /// Pull request number and draft flag before a [`Guess::Draft`] (also on the list and Home).
+    draft: Option<(u64, bool)>,
 }
 
 thread_local! {
@@ -2473,6 +2478,7 @@ fn apply_guess(ui: &MainWindow, t: &Target, n: u64, pull: bool, guess: Guess) ->
         comments: hub.get_pr_info().comments,
         page: PAGES.with(|c| c.borrow().pulls.get(&key).cloned()),
         issue: PAGES.with(|c| c.borrow().issues.get(&key).cloned()),
+        draft: matches!(guess, Guess::Draft(_)).then(|| (n, hub.get_pr_info().draft)),
     };
     match guess {
         Guess::Nothing => {}
@@ -2531,6 +2537,19 @@ fn apply_guess(ui: &MainWindow, t: &Target, n: u64, pull: bool, guess: Guess) ->
                 }
             });
         }
+        Guess::Draft(draft) => {
+            show_draft(ui, n, draft);
+            PAGES.with(|c| {
+                if let Some((p, _)) = c
+                    .borrow_mut()
+                    .pulls
+                    .get_mut(&key)
+                    .and_then(|d| d.talk.as_mut())
+                {
+                    p.draft = draft;
+                }
+            });
+        }
     }
     Some(undo)
 }
@@ -2547,6 +2566,9 @@ fn undo_guess(ui: &MainWindow, u: Undo) {
     } else {
         hub.set_issue(u.row);
         hub.set_issue_posts(u.posts);
+    }
+    if let Some((n, draft)) = u.draft {
+        show_draft(ui, n, draft);
     }
     PAGES.with(|c| {
         let mut c = c.borrow_mut();
@@ -2696,6 +2718,49 @@ fn after_write(ui: &MainWindow, n: u64, pull: bool, closed: bool) {
         }
     }
     set_projects(ui);
+}
+
+/// Shows pull request `n` of the open repository as a draft or ready for review: its page (when
+/// on screen), its row in the list and its inbox entry.
+fn show_draft(ui: &MainWindow, n: u64, draft: bool) {
+    let Some(t) = target() else { return };
+    let hub = ui.global::<Hub>();
+    if current_item(ui) == Some((n, true)) {
+        let mut info = hub.get_pr_info();
+        info.draft = draft;
+        hub.set_pr_info(info);
+        let mut pr = hub.get_pr();
+        pr.draft = draft;
+        hub.set_pr(pr);
+    }
+    let rows = hub.get_pulls();
+    if rows
+        .iter()
+        .any(|r| r.number as u64 == n && r.draft != draft)
+    {
+        hub.set_pulls(model(
+            rows.iter()
+                .map(|mut r| {
+                    if r.number as u64 == n {
+                        r.draft = draft;
+                    }
+                    r
+                })
+                .collect(),
+        ));
+    }
+    HS.with(|h| {
+        for (i, pid, _) in h.borrow_mut().inbox.iter_mut() {
+            if i.number == n
+                && i.is_pull
+                && *pid == t.pid
+                && i.owner.eq_ignore_ascii_case(&t.owner)
+                && i.repo.eq_ignore_ascii_case(&t.name)
+            {
+                i.draft = draft;
+            }
+        }
+    });
 }
 
 /// The pull request or issue on screen: (number, is a pull request).
@@ -3455,6 +3520,32 @@ pub fn wire(ui: &MainWindow, ctx: &Ctx, config_path: Option<PathBuf>) {
             move |c| {
                 written(c, n, pull, !open);
                 refresh_item(c, n, pull);
+            },
+        );
+    });
+    let c = ctx.clone();
+    hub.on_set_draft(move |draft| {
+        let Some(ui) = c.weak.upgrade() else { return };
+        let Some((n, true)) = current_item(&ui) else {
+            return;
+        };
+        write(
+            &c,
+            if draft { "to-draft" } else { "ready" },
+            if draft {
+                "Converted to draft"
+            } else {
+                "Marked ready for review"
+            },
+            Guess::Draft(draft),
+            move |cfg, t| {
+                Ok(conn(cfg, &t.pid)?
+                    .client
+                    .set_draft(&t.owner, &t.name, n, draft)?)
+            },
+            move |c| {
+                written(c, n, true, false);
+                refresh_item(c, n, true);
             },
         );
     });
