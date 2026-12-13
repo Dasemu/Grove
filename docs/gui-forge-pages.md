@@ -73,8 +73,37 @@ part is shown when it arrives, so the page waits for the slowest request instead
 An issue reads its detail and comments in parallel too.
 
 Pages read during the session are kept in memory (`PAGES`): reopening one shows it at once
-while it is read again. A write on the item drops its cached page; a config change or login
-drops them all.
+while it is read again. A write on the item edits its cached page (see below); a config change
+or login drops them all.
+
+## Writes answer at once
+
+A click on Comment, Approve, Request changes, Close, Reopen, Confirm merge, Create pull request
+or Submit new issue used to show nothing until the forge answered, then blanked the page to its
+placeholders while it was read again. Now (`write` in `hub.rs`):
+
+- the clicked button says what it is doing ("Commenting…", "Merging…", "Closing…") and every
+  write button is disabled until the forge answers (`Hub.pending`), so a slow forge cannot be
+  sent the same write twice;
+- the expected result is shown before the answer (`Guess`): the comment or review appears in
+  the conversation by the signed-in account, a closed, reopened or merged item changes state
+  (the merge box gives way to the merged banner). The cached page gets the same edit;
+- on success the page is read again over what is on screen (`fetch_pr`, `fetch_issue`): no
+  placeholders, the tab and the scroll position stay;
+- on failure the guess is rolled back, the comment box gets its text back
+  (`Hub.comment-draft`) and the error shows under the composer and as a toast;
+- the outcome toast shows and the buttons come back even if the user opened another screen
+  meanwhile; the page is only refreshed if it is still the one on screen;
+- merging asks once (the merge box's "Confirm merge"); the extra modal dialog is gone.
+
+## Mergeability
+
+GitHub answers `mergeable: null` until it has computed it in the background, and the merge box
+used to tell the user to reopen the pull request. Now Grove reads the pull request again after
+2, 3, 5, 8, 13 and 20 s (`MERGE_POLL`) while it is open, on screen and still unknown, and
+updates only the header and the merge box (the conversation is not rebuilt). The box says
+"Grove asks again every few seconds" meanwhile (`Hub.merge-polling`); if the forge still has no
+answer after the last read, a "Check again" button starts over.
 
 ## Loading states
 
@@ -105,6 +134,13 @@ checks reported"):
 - The GUI under Xvfb against a Gitea-like mock answering every pull request and issue request
   after 1.5 s: the five pull request requests start together, the conversation shows at 1.5 s
   and the commits, files and checks at 3 s (9 s before); placeholders show meanwhile.
+
+- Writes and mergeability under Xvfb against a mock whose writes take 3 s and whose pull
+  request reports `mergeable: null` for its first three reads: the box said "asks again" and
+  turned to "No conflicts" about 10 s in; a comment showed in the conversation 0.6 s after the
+  click with Merge disabled, and stayed (no duplicate) after the refresh; Confirm merge showed
+  the merged banner at 0.5 s; a refused comment was removed again, its text put back in the box
+  and the error shown.
 
 ## Not verified
 
