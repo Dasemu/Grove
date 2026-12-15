@@ -147,6 +147,10 @@ pub struct Group {
     /// Git URL of the repo new repos of this group start from (overrides `sync.template`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
+    /// Directory whose files every new repo of this group gets in its first commit, on top of
+    /// the template (overrides `sync.default_files`; `""` turns them off for this group).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_files: Option<String>,
     /// Default branch of new repos (default: the template's, else `main`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_branch: Option<String>,
@@ -245,6 +249,11 @@ pub struct Sync {
     /// Git URL of the repo new repos start from, for groups without their own `template`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
+    /// Directory whose files every new repo gets in its first commit, on top of the template
+    /// (e.g. a `.claude/` folder). Default: `default-files/` next to the default config file,
+    /// when it exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_files: Option<String>,
 }
 
 impl Sync {
@@ -274,6 +283,7 @@ impl Default for Sync {
             auto_clone_forks: false,
             remote_scan_s: default_remote_scan(),
             template: None,
+            default_files: None,
         }
     }
 }

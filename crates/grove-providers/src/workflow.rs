@@ -184,6 +184,7 @@ pub fn init(path: &Path, a: InitArgs, force: bool) -> Result<Config> {
             auto_clone: None,
             auto_clone_exclude: vec![],
             template: None,
+            default_files: None,
             default_branch: None,
             branches: vec![],
         }],
@@ -214,7 +215,14 @@ pub fn login(cfg: &Config, id: &str, tok: &str) -> Result<String> {
 
 /// Creates the remote repo, the local bare layout, the mirrors and the registry entry.
 pub fn new_repo(cfg: &Config, group_name: &str, name: &str, private: bool) -> Result<PathBuf> {
-    new_repo_with(cfg, group_name, name, private, &TemplateChoice::Configured)
+    new_repo_with(
+        cfg,
+        group_name,
+        name,
+        private,
+        &TemplateChoice::Configured,
+        true,
+    )
 }
 
 /// Which template a new repo starts from.
@@ -236,14 +244,40 @@ pub fn template_of(cfg: &Config, grp: &Group) -> Option<String> {
         .filter(|t| !t.trim().is_empty())
 }
 
+/// The directory of default files new repos of `grp` get in their first commit: the group's
+/// `default_files`, else `sync.default_files`, else `default-files/` next to the default config
+/// file when that exists. `""` turns them off; a configured directory that is missing is an
+/// error, so a typo does not silently create repos without them.
+pub fn default_files_of(cfg: &Config, grp: &Group) -> Result<Option<PathBuf>> {
+    let set = grp
+        .default_files
+        .as_deref()
+        .or(cfg.sync.default_files.as_deref())
+        .map(str::trim);
+    match set {
+        Some("") => Ok(None),
+        Some(p) => {
+            let dir = grove_core::config::expand_home(p);
+            if !dir.is_dir() {
+                bail!("default files directory {} does not exist", dir.display());
+            }
+            Ok(Some(dir))
+        }
+        None => Ok(Config::default_path()
+            .and_then(|p| p.parent().map(|d| d.join("default-files")))
+            .filter(|d| d.is_dir())),
+    }
+}
+
 /// Creates the repo on the group's forge with the group's rules: owner, mirrors, template,
-/// default branch and extra branches.
+/// default files (unless `default_files` is false), default branch and extra branches.
 pub fn new_repo_with(
     cfg: &Config,
     group_name: &str,
     name: &str,
     private: bool,
     template: &TemplateChoice,
+    default_files: bool,
 ) -> Result<PathBuf> {
     let grp = group(cfg, group_name)?;
     url::check_repo_name(name)?;
@@ -258,10 +292,28 @@ pub fn new_repo_with(
     };
     // Fetch the template before anything is created on the forge: a bad template URL must not
     // leave an empty repo behind.
-    let staged = match &template_url {
-        Some(u) => Some(fetch_template(cfg, u)?),
-        None => None,
+    let defaults = if default_files {
+        default_files_of(cfg, grp)?
+    } else {
+        None
     };
+    let staged = match (&template_url, &defaults) {
+        (Some(u), _) => Some(fetch_template(cfg, u)?),
+        (None, Some(_)) => Some(Staged {
+            dir: stage_dir("defaults")?,
+            branch: None,
+        }),
+        (None, None) => None,
+    };
+    if let (Some(s), Some(d)) = (&staged, &defaults)
+        && let Err(e) = copy_tree(d, &s.dir)
+    {
+        let _ = fs::remove_dir_all(&s.dir);
+        return Err(e.context(format!(
+            "cannot copy the default files from {}",
+            d.display()
+        )));
+    }
     let res = (|| -> Result<PathBuf> {
         let route = grp.route(private);
         let primary = connect(cfg, &route.primary)?;
@@ -299,9 +351,10 @@ pub fn new_repo_with(
             branch: branch.clone(),
             extra_branches: grp.branches.clone(),
             tree_from: staged.as_ref().map(|s| s.dir.clone()),
-            message: match &template_url {
-                Some(u) => format!("chore: initial commit from template {u}"),
-                None => "chore: initial commit".into(),
+            message: match (&template_url, &defaults) {
+                (Some(u), _) => format!("chore: initial commit from template {u}"),
+                (None, Some(_)) => "chore: initial commit with default files".into(),
+                (None, None) => "chore: initial commit".into(),
             },
         };
         let wt = init_bare_layout_with(&dir, &local_url, &init)?;
@@ -311,10 +364,11 @@ pub fn new_repo_with(
         println!(
             "pushed {} ({}); worktree {}",
             branches.join(", "),
-            if template_url.is_some() {
-                "from the template"
-            } else {
-                "empty initial commit"
+            match (template_url.is_some(), defaults.is_some()) {
+                (true, true) => "from the template, with default files",
+                (true, false) => "from the template",
+                (false, true) => "with default files",
+                (false, false) => "empty initial commit",
             },
             wt.display()
         );
@@ -357,14 +411,11 @@ struct Staged {
 /// Shallow-clones `u` into a temporary directory and drops its `.git`. A URL on a configured
 /// provider is fetched with that provider's credentials; any other URL without credentials.
 fn fetch_template(cfg: &Config, u: &str) -> Result<Staged> {
-    let base = Config::state_dir()
-        .context("cannot determine state dir")?
-        .join("tmp");
-    fs::create_dir_all(&base)?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let dir = base.join(format!("template-{stamp}"));
+    let dir = stage_path("template")?;
+    let base = dir
+        .parent()
+        .context("staging dir has no parent")?
+        .to_path_buf();
     let env = match provider_for_url(cfg, u) {
         Some((pid, _)) => connect(cfg, pid)
             .map(|f| f.git_env)
@@ -380,6 +431,57 @@ fn fetch_template(cfg: &Config, u: &str) -> Result<Staged> {
         .flatten();
     fs::remove_dir_all(dir.join(".git"))?;
     Ok(Staged { dir, branch })
+}
+
+/// A fresh path under the state dir's `tmp/` for staging a first commit (not created).
+fn stage_path(kind: &str) -> Result<PathBuf> {
+    let base = Config::state_dir()
+        .context("cannot determine state dir")?
+        .join("tmp");
+    fs::create_dir_all(&base)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    Ok(base.join(format!("{kind}-{stamp}")))
+}
+
+/// [`stage_path`], created empty.
+fn stage_dir(kind: &str) -> Result<PathBuf> {
+    let dir = stage_path(kind)?;
+    fs::create_dir(&dir)?;
+    Ok(dir)
+}
+
+/// Copies the files under `src` into `dst`, replacing what is already there (a template's
+/// file of the same name), keeping permissions (executable hooks) and symlinks. `.git`
+/// directories are skipped.
+pub fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for e in fs::read_dir(src)?.filter_map(std::result::Result::ok) {
+        let (from, to) = (e.path(), dst.join(e.file_name()));
+        let ft = e.file_type()?;
+        if ft.is_dir() && e.file_name() == ".git" {
+            continue;
+        }
+        // Make room when the kinds differ (a template file where a default dir goes, ...).
+        if let Ok(m) = fs::symlink_metadata(&to)
+            && (m.is_dir() != ft.is_dir() || m.file_type().is_symlink() || ft.is_symlink())
+        {
+            if m.is_dir() {
+                fs::remove_dir_all(&to)?;
+            } else {
+                fs::remove_file(&to)?;
+            }
+        }
+        if ft.is_dir() {
+            copy_tree(&from, &to)?;
+        } else if ft.is_symlink() {
+            std::os::unix::fs::symlink(fs::read_link(&from)?, &to)?;
+        } else if ft.is_file() {
+            fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
 }
 
 /// Replaces `{{key}}` with its value in every text file under `dir` (files over 1 MiB and
@@ -1142,6 +1244,69 @@ mod tests {
             "{{unknown}} api"
         );
         assert_eq!(fs::read(d.join("bin")).unwrap(), b"{{name}}\0");
+    }
+
+    #[test]
+    fn default_files_overlay_the_template_keeping_modes_and_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = crate::test_tmp::TempDir::new("grove-defaults");
+        let (src, dst) = (tmp.path().join("defaults"), tmp.path().join("staged"));
+        fs::create_dir_all(src.join(".claude/hooks")).unwrap();
+        fs::create_dir_all(src.join(".git")).unwrap();
+        fs::write(src.join(".git/HEAD"), "x").unwrap();
+        fs::write(src.join(".claude/settings.json"), "{}").unwrap();
+        let hook = src.join(".claude/hooks/session-start.sh");
+        fs::write(&hook, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(src.join("CLAUDE.md"), "# {{name}}\n").unwrap();
+        std::os::unix::fs::symlink("CLAUDE.md", src.join("AGENTS.md")).unwrap();
+        // The template already has a CLAUDE.md and a file where a default directory goes.
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(dst.join("CLAUDE.md"), "template\n").unwrap();
+        fs::write(dst.join(".claude"), "a file").unwrap();
+        fs::write(dst.join("README.md"), "keep\n").unwrap();
+
+        copy_tree(&src, &dst).unwrap();
+        assert_eq!(
+            fs::read_to_string(dst.join("CLAUDE.md")).unwrap(),
+            "# {{name}}\n"
+        );
+        assert_eq!(fs::read_to_string(dst.join("README.md")).unwrap(), "keep\n");
+        assert_eq!(
+            fs::read_to_string(dst.join(".claude/settings.json")).unwrap(),
+            "{}"
+        );
+        let mode = fs::metadata(dst.join(".claude/hooks/session-start.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0o111);
+        assert_eq!(
+            fs::read_link(dst.join("AGENTS.md")).unwrap(),
+            PathBuf::from("CLAUDE.md")
+        );
+        assert!(!dst.join(".git").exists());
+    }
+
+    #[test]
+    fn default_files_come_from_the_group_then_the_global_setting() {
+        let tmp = crate::test_tmp::TempDir::new("grove-defaults-cfg");
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let mut cfg = Config::parse(
+            "[machine]\nname=\"a\"\n[root]\npath=\"/x\"\n[providers.p]\nkind=\"github\"\n[[groups]]\nname=\"g\"\nprimary=\"p\"\n",
+        )
+        .unwrap();
+        cfg.sync.default_files = Some(a.to_string_lossy().into());
+        let mut grp = cfg.groups[0].clone();
+        assert_eq!(default_files_of(&cfg, &grp).unwrap(), Some(a.clone()));
+        grp.default_files = Some(b.to_string_lossy().into());
+        assert_eq!(default_files_of(&cfg, &grp).unwrap(), Some(b));
+        grp.default_files = Some(String::new());
+        assert_eq!(default_files_of(&cfg, &grp).unwrap(), None);
+        grp.default_files = Some(tmp.path().join("missing").to_string_lossy().into());
+        assert!(default_files_of(&cfg, &grp).is_err());
     }
 
     #[test]
