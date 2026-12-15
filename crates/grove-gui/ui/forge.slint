@@ -19,6 +19,8 @@ export struct RepoCard {
     visibility: string,
     updated: string,
     local: bool,
+    // On this machine only: the forge does not list it (no remote, or deleted there).
+    local-only: bool,
     path: string,
     // Extra badges, comma separated: "archived", "fork", "mirror", "empty".
     flags: string,
@@ -270,6 +272,9 @@ export global Hub {
     in property <int> open-pulls: -1;
     in property <PrInfo> pr-info;
     in-out property <bool> merge-confirm;
+    // The repository page's delete panel is open, and what was typed to confirm a forge delete.
+    in-out property <bool> delete-open;
+    in-out property <string> delete-typed;
     in-out property <int> merge-method;
     in property <[GraphRow]> graph;
     in property <[GraphLabel]> graph-labels;
@@ -348,6 +353,10 @@ export global Hub {
     callback open-url(string);
     callback open-local(string);
     callback forget-repo(string);
+    // Moves a repository that is only on this machine to the purged directory (`grove delete`).
+    callback delete-local(string);
+    // Deletes the repository on its forge, then moves the local copy, if any, aside.
+    callback delete-remote(string);
     callback scan-remote();
     callback tab-changed(string);
     callback branch-changed(string);
@@ -1897,6 +1906,137 @@ component AboutLine inherits HorizontalLayout {
     }
 }
 
+// What deleting the open repository can mean: a repository only on this machine moves to the
+// purged directory; one on a forge is removed from this machine (forget), or deleted on the forge
+// after its full name is typed.
+component DeletePanel inherits Rectangle {
+    property <string> full: Hub.repo.owner + "/" + Hub.repo.name;
+    background: Theme.surface;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Theme.closed;
+    height: lay.preferred-height;
+    lay := VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+        alignment: start;
+        Text {
+            text: "Delete " + (Hub.repo.owner != "" ? root.full : Hub.repo.name);
+            font-size: 16px;
+            font-weight: 700;
+            color: Theme.fg;
+        }
+
+        if Hub.repo.local-only: VerticalLayout {
+            spacing: 10px;
+            for l in [
+                "This repository is only on this machine.",
+                "Grove moves it, uncommitted work included, to the purged folder of the Grove root.",
+                "Delete it from there when you no longer need it.",
+            ]: Text {
+                text: l;
+                color: Theme.muted;
+                overflow: elide;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                GhButton {
+                    text: Hub.pending == "delete" ? "Deleting…" : "Delete from this machine";
+                    icon: "trash";
+                    kind: "danger";
+                    enabled: Hub.pending == "";
+                    clicked => {
+                        Hub.delete-local(Hub.repo.key);
+                    }
+                }
+                GhButton {
+                    text: "Cancel";
+                    clicked => {
+                        Hub.delete-open = false;
+                    }
+                }
+            }
+        }
+
+        if !Hub.repo.local-only && Hub.repo.local: VerticalLayout {
+            spacing: 8px;
+            Text {
+                text: "Remove from this machine";
+                font-weight: 600;
+                color: Theme.fg;
+            }
+            for l in [
+                "Keeps it on the forge. Every worktree must be committed and pushed.",
+                "The local copy moves to the purged folder, and auto-clone leaves it alone on every machine.",
+            ]: Text {
+                text: l;
+                color: Theme.muted;
+                overflow: elide;
+            }
+            HorizontalLayout {
+                alignment: start;
+                GhButton {
+                    text: Hub.pending == "forget" ? "Removing…" : "Remove from this machine";
+                    icon: "local";
+                    enabled: Hub.pending == "";
+                    clicked => {
+                        Hub.forget-repo(Hub.repo.key);
+                    }
+                }
+            }
+        }
+
+        if !Hub.repo.local-only: VerticalLayout {
+            spacing: 8px;
+            Text {
+                text: "Delete on the forge";
+                font-weight: 600;
+                color: Theme.closed;
+            }
+            Text {
+                text: "Deletes it on the forge with its issues, pull requests and actions. This cannot be undone.";
+                color: Theme.muted;
+                overflow: elide;
+            }
+            if Hub.repo.local: Text {
+                text: "The local copy moves to the purged folder.";
+                color: Theme.muted;
+                overflow: elide;
+            }
+            Text {
+                text: "Type " + root.full + " to confirm.";
+                color: Theme.muted;
+                overflow: elide;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                LineEdit {
+                    width: 280px;
+                    placeholder-text: root.full;
+                    text <=> Hub.delete-typed;
+                }
+                GhButton {
+                    text: Hub.pending == "delete" ? "Deleting…" : "Delete this repository";
+                    icon: "trash";
+                    kind: "danger";
+                    enabled: Hub.pending == "" && Hub.delete-typed == root.full;
+                    clicked => {
+                        Hub.delete-remote(Hub.repo.key);
+                    }
+                }
+                GhButton {
+                    text: "Cancel";
+                    clicked => {
+                        Hub.delete-open = false;
+                    }
+                }
+            }
+        }
+    }
+}
+
 export component RepoView inherits VerticalLayout {
     spacing: 16px;
     alignment: start;
@@ -1984,7 +2124,22 @@ export component RepoView inherits VerticalLayout {
                 }
             }
         }
+        VerticalLayout {
+            alignment: center;
+            GhButton {
+                text: "Delete";
+                icon: "trash";
+                kind: "danger";
+                enabled: Hub.pending == "";
+                clicked => {
+                    Hub.delete-typed = "";
+                    Hub.delete-open = !Hub.delete-open;
+                }
+            }
+        }
     }
+
+    if Hub.delete-open: DeletePanel { }
 
     TabBar {
         for t in [

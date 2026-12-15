@@ -146,3 +146,52 @@ fn forget_and_unforget_take_unicode_groups_in_nfc_or_nfd() {
     let o = gs(&cfg, &base, &["forget", "Dario/clawdito", "--keep-files"]);
     assert!(out(&o).contains("no namespace"), "{}", out(&o));
 }
+
+#[test]
+fn delete_moves_only_repos_that_exist_nowhere_else() {
+    let base = tmp("delete");
+    let cfg = base.join("config.toml");
+    fs::write(
+        &cfg,
+        format!(
+            "[machine]\nname=\"desk\"\n[root]\npath=\"{}\"\n[providers.p]\nkind=\"gitea\"\n\
+             [[groups]]\nname=\"G\"\nprimary=\"p\"\n",
+            base.display()
+        ),
+    )
+    .unwrap();
+    let mk = |name: &str| {
+        let dir = base.join("G").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "--bare", ".bare"]);
+        dir
+    };
+    // No origin: only here, so it moves (local work and all), and nothing is ignored.
+    let lone = mk("lone");
+    fs::write(lone.join("notes.txt"), "x\n").unwrap();
+    let o = gs(&cfg, &base, &["delete", "G/lone"]);
+    assert!(o.status.success(), "{}", out(&o));
+    assert!(!lone.exists());
+    assert!(base.join("Purged/G/lone/notes.txt").exists());
+    assert!(base.join("Purged/G/lone/.bare").is_dir());
+
+    // An origin whose forge cannot be asked is refused, and nothing moves.
+    let kept = mk("kept");
+    git(
+        &kept.join(".bare"),
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://elsewhere.example/a/kept.git",
+        ],
+    );
+    let o = gs(&cfg, &base, &["delete", "G/kept"]);
+    assert!(!o.status.success());
+    assert!(out(&o).contains("cannot tell"), "{}", out(&o));
+    assert!(kept.join(".bare").is_dir());
+
+    let o = gs(&cfg, &base, &["delete", "G/missing"]);
+    assert!(!o.status.success());
+    assert!(out(&o).contains("not a bare-layout repo"), "{}", out(&o));
+}

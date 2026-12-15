@@ -522,6 +522,7 @@ fn card(p: &Project) -> RepoCard {
             ago(&p.updated_at).into()
         },
         local: p.path.is_some(),
+        local_only: p.flags.contains(&"local only"),
         path: p
             .path
             .as_ref()
@@ -1134,6 +1135,7 @@ pub fn open_repo(ctx: &Ctx, key: &str, tab: &str) {
     });
     let hub = ui.global::<Hub>();
     hub.set_repo(card(&p));
+    hub.set_delete_open(false);
     hub.set_error("".into());
     hub.set_tab(tab.into());
     hub.set_pr_open(false);
@@ -3194,6 +3196,57 @@ pub fn set_namespaces(ui: &MainWindow, names: &[String]) {
 }
 
 /// Drops cached connections and lists (after a config change or a login).
+/// Takes the open repository off this machine with `grove forget` or `grove delete` (both move it
+/// to the purged directory), then leaves its page.
+fn local_removal(ctx: &Ctx, key: &str, cmd: &'static str, ok_msg: &'static str) {
+    let Some(ui) = ctx.weak.upgrade() else { return };
+    let Some((_, _, name, group)) = parse_key(key) else {
+        return;
+    };
+    let name = dir_name(name);
+    let hub = ui.global::<Hub>();
+    if group.is_empty() {
+        toast(&ui, "This repository belongs to no namespace", true);
+        return;
+    }
+    if !hub.get_pending().is_empty() {
+        return;
+    }
+    hub.set_pending(cmd.into());
+    let c = ctx.clone();
+    let args = vec![cmd.to_string(), format!("{group}/{name}")];
+    crate::run_cli(ctx, &ui, None, args, String::new(), move |ui, ok, text| {
+        ui.global::<Hub>().set_pending("".into());
+        if ok {
+            toast(ui, ok_msg, false);
+            left_repo(&c);
+        } else {
+            toast(ui, &crate::cli_error(&text), true);
+        }
+    });
+}
+
+/// The directory name of the open repository's clone (it may differ from the forge name), else
+/// `name`.
+fn dir_name(name: String) -> String {
+    target()
+        .and_then(|t| t.path)
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or(name)
+}
+
+/// The open repository was deleted or removed: back to a fresh Projects list.
+fn left_repo(ctx: &Ctx) {
+    let Some(ui) = ctx.weak.upgrade() else { return };
+    ui.global::<Hub>().set_delete_open(false);
+    invalidate();
+    HS.with(|h| h.borrow_mut().inbox_at = None);
+    if ui.get_view() == "frepo" {
+        ui.set_view("projects".into());
+    }
+    refresh(ctx, true, false);
+}
+
 pub fn invalidate() {
     conns().lock().unwrap().clear();
     HS.with(|h| h.borrow_mut().projects_at = None);
@@ -3285,19 +3338,45 @@ pub fn wire(ui: &MainWindow, ctx: &Ctx, config_path: Option<PathBuf>) {
         });
     });
     let c = ctx.clone();
-    hub.on_forget_repo(move |k| {
-        let Some(ui) = c.weak.upgrade() else { return };
+    hub.on_forget_repo(move |k| local_removal(&c, &k, "forget", "Removed from this machine"));
+    let c = ctx.clone();
+    hub.on_delete_local(move |k| local_removal(&c, &k, "delete", "Deleted from this machine"));
+    let c = ctx.clone();
+    hub.on_delete_remote(move |k| {
         let Some((_, _, name, group)) = parse_key(&k) else {
             return;
         };
-        crate::run_cli(
+        let local = target().is_some_and(|t| t.path.is_some());
+        let name = dir_name(name);
+        write(
             &c,
-            &ui,
-            None,
-            vec!["forget".into(), format!("{group}/{name}")],
-            String::new(),
-            |ui, ok, text| {
-                toast(ui, text.lines().last().unwrap_or(""), !ok);
+            "delete",
+            "Repository deleted on the forge",
+            Guess::Nothing,
+            |cfg, t| Ok(conn(cfg, &t.pid)?.client.delete_repo(&t.owner, &t.name)?),
+            move |c| {
+                if !local || group.is_empty() {
+                    return left_repo(c);
+                }
+                // Gone on the forge, so `grove delete` accepts it: the clone moves aside.
+                let Some(ui) = c.weak.upgrade() else { return };
+                let c2 = c.clone();
+                ui.global::<Hub>().set_pending("delete".into());
+                let args = vec!["delete".into(), format!("{group}/{name}")];
+                crate::run_cli(c, &ui, None, args, String::new(), move |ui, ok, text| {
+                    ui.global::<Hub>().set_pending("".into());
+                    if !ok {
+                        toast(
+                            ui,
+                            &format!(
+                                "Deleted on the forge; the local copy stays: {}",
+                                crate::cli_error(&text)
+                            ),
+                            true,
+                        );
+                    }
+                    left_repo(&c2);
+                });
             },
         );
     });
