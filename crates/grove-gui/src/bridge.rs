@@ -22,6 +22,7 @@ const ALLOWED: &[&str] = &[
     "provider",
     "open",
     "forget",
+    "delete",
     "unforget",
 ];
 
