@@ -238,6 +238,8 @@ real forges where possible.
   user's touched), creates the extra branches at the same commit with their own worktrees, pushes
   the default branch first and sets it as the forge's default. `--template URL` and
   `--no-template` override the configured one.
+- Local default files (`sync.default_files`, per-group `default_files`, else
+  `~/.config/grove/default-files/`) are copied on top of the template: see `default-files.md`.
 - `contrib/template-example/`: README, LICENSE (MIT, placeholders), `.gitignore`,
   `.editorconfig`, `.env.example`, a CI workflow, and `TEMPLATE.md` explaining how to use it.
 
