@@ -522,6 +522,7 @@ fn card(p: &Project) -> RepoCard {
             ago(&p.updated_at).into()
         },
         local: p.path.is_some(),
+        local_only: p.flags.contains(&"local only"),
         path: p
             .path
             .as_ref()
@@ -805,6 +806,7 @@ fn inbox_rows(
                 number: i.number as i32,
                 title: i.title.clone().into(),
                 is_pull: i.is_pull,
+                draft: i.draft,
                 author: i.author.clone().into(),
                 updated: ago(&i.updated_at).into(),
                 reason: i.reason.clone().into(),
@@ -1133,6 +1135,7 @@ pub fn open_repo(ctx: &Ctx, key: &str, tab: &str) {
     });
     let hub = ui.global::<Hub>();
     hub.set_repo(card(&p));
+    hub.set_delete_open(false);
     hub.set_error("".into());
     hub.set_tab(tab.into());
     hub.set_pr_open(false);
@@ -1700,9 +1703,6 @@ fn plural(n: u64, word: &str) -> String {
 
 fn pull_row(p: &forge::Pull) -> ItemRow {
     let mut meta = format!("{} → {}", p.head, p.base);
-    if p.draft {
-        meta.push_str(" · draft");
-    }
     if p.comments > 0 {
         meta.push_str(&format!(" · {}", plural(p.comments, "comment")));
     }
@@ -1711,6 +1711,7 @@ fn pull_row(p: &forge::Pull) -> ItemRow {
         title: p.title.clone().into(),
         author: p.author.clone().into(),
         state: p.state.clone().into(),
+        draft: p.draft,
         updated: ago(&p.updated_at).into(),
         meta: meta.into(),
         url: p.url.clone().into(),
@@ -1733,6 +1734,7 @@ fn issue_row(i: &forge::Issue) -> ItemRow {
         title: i.title.clone().into(),
         author: i.author.clone().into(),
         state: i.state.clone().into(),
+        draft: false,
         updated: ago(&i.updated_at).into(),
         meta: meta.join(" · ").into(),
         url: i.url.clone().into(),
@@ -1814,16 +1816,29 @@ fn show_pr_talk(ui: &MainWindow, p: &forge::Pull, talk: &[forge::Comment]) {
     let mut info = hub.get_pr_info();
     info.base = p.base.clone().into();
     info.head = p.head.clone().into();
+    info.draft = p.draft;
+    info.comments = talk.len() as i32;
+    info.created = ago(&p.created_at).into();
+    info.initial = initial(&p.author);
+    hub.set_pr_info(info);
+    HS.with(|h| h.borrow_mut().pr_head_sha = p.head_sha.clone());
+    hub.set_pr_branches(format!("{} into {}", p.head, p.base).into());
+    show_mergeable(ui, p);
+    hub.set_pr_body(md_model(&p.body));
+    hub.set_pr_posts(posts(talk.to_vec()));
+}
+
+/// The header row and the merge box's conflict line of pull request `p`: the only parts a
+/// mergeability poll changes, so the conversation is not rebuilt (nor scrolled) every time.
+fn show_mergeable(ui: &MainWindow, p: &forge::Pull) {
+    let hub = ui.global::<Hub>();
+    let mut info = hub.get_pr_info();
     info.mergeable = match p.mergeable {
         Some(true) => "yes",
         Some(false) => "no",
         None => "unknown",
     }
     .into();
-    info.draft = p.draft;
-    info.comments = talk.len() as i32;
-    info.created = ago(&p.created_at).into();
-    info.initial = initial(&p.author);
     hub.set_pr_info(info);
     let mut row = pull_row(p);
     row.meta = match p.mergeable {
@@ -1834,11 +1849,83 @@ fn show_pr_talk(ui: &MainWindow, p: &forge::Pull, talk: &[forge::Comment]) {
         None => "The forge has not computed whether this can be merged yet.",
     }
     .into();
-    HS.with(|h| h.borrow_mut().pr_head_sha = p.head_sha.clone());
-    hub.set_pr_branches(format!("{} into {}", p.head, p.base).into());
     hub.set_pr(row);
-    hub.set_pr_body(md_model(&p.body));
-    hub.set_pr_posts(posts(talk.to_vec()));
+}
+
+/// Seconds between the reads of a pull request whose mergeability the forge is still computing
+/// (GitHub answers `null` at first and works it out in the background).
+const MERGE_POLL: [u64; 6] = [2, 3, 5, 8, 13, 20];
+
+fn mergeable_pending(p: &forge::Pull) -> bool {
+    p.state == "open" && p.mergeable.is_none()
+}
+
+/// Reads pull request `n` again after `delay` seconds while the forge has not computed whether
+/// it can be merged, `attempt` counting the reads so far; stops once it knows, once the page
+/// changed (`epoch_id`), or after [`MERGE_POLL`] runs out.
+fn poll_mergeable(ctx: &Ctx, n: u64, epoch_id: u64, attempt: usize, delay: u64) {
+    let Some(ui) = ctx.weak.upgrade() else { return };
+    let hub = ui.global::<Hub>();
+    if attempt >= MERGE_POLL.len() {
+        hub.set_merge_polling(false);
+        return;
+    }
+    hub.set_merge_polling(true);
+    let c = ctx.clone();
+    slint::Timer::single_shot(Duration::from_secs(delay), move || {
+        let still_here = current() == epoch_id
+            && HS.with(|h| h.borrow().pr == n)
+            && c.weak.upgrade().is_some_and(|ui| {
+                let hub = ui.global::<Hub>();
+                hub.get_tab() == "pulls" && hub.get_pr_open()
+            });
+        let Some(t) = target().filter(|_| still_here) else {
+            if let Some(ui) = c.weak.upgrade() {
+                ui.global::<Hub>().set_merge_polling(false);
+            }
+            return;
+        };
+        let key = page_key(&t, n);
+        let c2 = c.clone();
+        bg(
+            &c.weak,
+            epoch_id,
+            move |cfg| {
+                Ok(conn(cfg, &t.pid)?
+                    .client
+                    .pull_detail(&t.owner, &t.name, n)?)
+            },
+            move |ui, r| match r {
+                Ok(p) => {
+                    show_mergeable(ui, &p);
+                    let pending = mergeable_pending(&p);
+                    PAGES.with(|c| {
+                        if let Some((cp, _)) = c
+                            .borrow_mut()
+                            .pulls
+                            .get_mut(&key)
+                            .and_then(|d| d.talk.as_mut())
+                        {
+                            *cp = p;
+                        }
+                    });
+                    if pending {
+                        let next = attempt + 1;
+                        poll_mergeable(
+                            &c2,
+                            n,
+                            epoch_id,
+                            next,
+                            MERGE_POLL.get(next).copied().unwrap_or(0),
+                        );
+                    } else {
+                        ui.global::<Hub>().set_merge_polling(false);
+                    }
+                }
+                Err(_) => ui.global::<Hub>().set_merge_polling(false),
+            },
+        );
+    });
 }
 
 /// Counts in the header and the tabs, and the Commits, Checks and Files tabs.
@@ -1905,6 +1992,7 @@ fn known_row(ui: &MainWindow, t: &Target, n: u64, pull: bool) -> ItemRow {
                 title: i.title.clone().into(),
                 author: i.author.clone().into(),
                 state: "open".into(),
+                draft: i.draft,
                 updated: ago(&i.updated_at).into(),
                 url: i.url.clone().into(),
                 ..Default::default()
@@ -1927,6 +2015,10 @@ fn open_pr(ctx: &Ctx, n: u64) {
     hub.set_new_pr_form(false);
     hub.set_pr_tab("conversation".into());
     hub.set_merge_confirm(false);
+    hub.set_merge_polling(false);
+    if HS.with(|h| h.borrow().pr) != n {
+        hub.set_comment_draft("".into());
+    }
     hub.set_action_out(Out {
         text: "".into(),
         ok: true,
@@ -1970,11 +2062,19 @@ fn open_pr(ctx: &Ctx, n: u64) {
     }
     hub.set_pr_loading(cached.as_ref().is_none_or(|c| c.talk.is_none()));
     hub.set_pr_rest_loading(cached.as_ref().is_none_or(|c| c.rest.is_none()));
+    fetch_pr(ctx, t, n);
+}
+
+/// Reads pull request `n` of `t` from the forge and shows it, over whatever is on screen (a
+/// cached page, a skeleton, or an optimistic edit after a write). Keeps polling the mergeability
+/// while the forge has not computed it.
+fn fetch_pr(ctx: &Ctx, t: Target, n: u64) {
+    let key = page_key(&t, n);
     let epoch_id = bump();
     // The checks need the head commit, which comes with the detail.
     let (sha_tx, sha_rx) = std::sync::mpsc::channel::<String>();
     // Conversation: the detail, comments and reviews, read side by side.
-    let (t1, k1) = (t.clone(), key.clone());
+    let (t1, k1, c1) = (t.clone(), key.clone(), ctx.clone());
     bg(
         &ctx.weak,
         epoch_id,
@@ -1998,6 +2098,9 @@ fn open_pr(ctx: &Ctx, n: u64) {
             Ok((p, talk)) => {
                 ui.global::<Hub>().set_pr_loading(false);
                 show_pr_talk(ui, &p, &talk);
+                if mergeable_pending(&p) {
+                    poll_mergeable(&c1, n, epoch_id, 0, MERGE_POLL[0]);
+                }
                 PAGES.with(|c| c.borrow_mut().pulls.entry(k1).or_default().talk = Some((p, talk)));
             }
             Err(e) => {
@@ -2137,6 +2240,9 @@ fn open_issue(ctx: &Ctx, n: u64) {
         text: "".into(),
         ok: true,
     });
+    if HS.with(|h| h.borrow().issue) != n {
+        hub.set_comment_draft("".into());
+    }
     HS.with(|h| h.borrow_mut().issue = n);
     let key = page_key(&t, n);
     match PAGES.with(|c| c.borrow().issues.get(&key).cloned()) {
@@ -2158,6 +2264,12 @@ fn open_issue(ctx: &Ctx, n: u64) {
             hub.set_issue(row);
         }
     }
+    fetch_issue(ctx, t, n);
+}
+
+/// Reads issue `n` of `t` from the forge and shows it over whatever is on screen.
+fn fetch_issue(ctx: &Ctx, t: Target, n: u64) {
+    let key = page_key(&t, n);
     let epoch_id = bump();
     bg(
         &ctx.weak,
@@ -2314,48 +2426,261 @@ fn open_job(ctx: &Ctx, id: &str, name: &str) {
 
 // ---------- writes (pull requests, issues) ----------
 
-/// Runs a forge write; on success shows `ok_msg` and runs `after` on the UI thread.
+/// What a write is expected to change, shown before the forge answers so a click has a visible
+/// result at once. Rolled back if the write fails; the page is read again once it succeeds.
+enum Guess {
+    Nothing,
+    /// A comment or review by the signed-in account (`review` empty for a plain comment).
+    Post {
+        body: String,
+        review: &'static str,
+    },
+    /// The item's new state: `open`, `closed` or `merged`.
+    State(&'static str),
+    /// The pull request becomes a draft (`true`) or ready for review.
+    Draft(bool),
+}
+
+/// The screen and the cached page as they were before a [`Guess`], to put back on failure.
+struct Undo {
+    key: String,
+    pull: bool,
+    row: ItemRow,
+    posts: ModelRc<Post>,
+    comments: i32,
+    page: Option<PrData>,
+    issue: Option<(forge::Issue, Vec<forge::Comment>)>,
+    /// Pull request number and draft flag before a [`Guess::Draft`] (also on the list and Home).
+    draft: Option<(u64, bool)>,
+}
+
+thread_local! {
+    /// Guesses of the writes in flight, by write id (models cannot leave the UI thread).
+    static UNDO: RefCell<HashMap<u64, Undo>> = RefCell::new(HashMap::new());
+}
+
+static WRITE_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Shows `guess` on item `n` of `t` (the one on screen) and in its cached page.
+fn apply_guess(ui: &MainWindow, t: &Target, n: u64, pull: bool, guess: Guess) -> Option<Undo> {
+    if matches!(guess, Guess::Nothing) {
+        return None;
+    }
+    let hub = ui.global::<Hub>();
+    let key = page_key(t, n);
+    let undo = Undo {
+        key: key.clone(),
+        pull,
+        row: if pull { hub.get_pr() } else { hub.get_issue() },
+        posts: if pull {
+            hub.get_pr_posts()
+        } else {
+            hub.get_issue_posts()
+        },
+        comments: hub.get_pr_info().comments,
+        page: PAGES.with(|c| c.borrow().pulls.get(&key).cloned()),
+        issue: PAGES.with(|c| c.borrow().issues.get(&key).cloned()),
+        draft: matches!(guess, Guess::Draft(_)).then(|| (n, hub.get_pr_info().draft)),
+    };
+    match guess {
+        Guess::Nothing => {}
+        Guess::Post { body, review } => {
+            let author = conns()
+                .lock()
+                .unwrap()
+                .get(&t.pid)
+                .map(|c| c.login.clone())
+                .unwrap_or_default();
+            let comment = forge::Comment {
+                author,
+                body,
+                created_at: now_rfc3339(),
+                review: review.into(),
+            };
+            let mut list: Vec<Post> = undo.posts.iter().collect();
+            if let Some(p) = posts(vec![comment.clone()]).row_data(0) {
+                list.push(p);
+            }
+            if pull {
+                hub.set_pr_posts(model(list));
+                let mut info = hub.get_pr_info();
+                info.comments = info.comments.max(0) + 1;
+                hub.set_pr_info(info);
+            } else {
+                hub.set_issue_posts(model(list));
+            }
+            PAGES.with(|c| {
+                let mut c = c.borrow_mut();
+                if pull {
+                    if let Some((_, talk)) = c.pulls.get_mut(&key).and_then(|d| d.talk.as_mut()) {
+                        talk.push(comment);
+                    }
+                } else if let Some((_, talk)) = c.issues.get_mut(&key) {
+                    talk.push(comment);
+                }
+            });
+        }
+        Guess::State(state) => {
+            let mut row = undo.row.clone();
+            row.state = state.into();
+            if pull {
+                hub.set_pr(row);
+            } else {
+                hub.set_issue(row);
+            }
+            PAGES.with(|c| {
+                let mut c = c.borrow_mut();
+                if pull {
+                    if let Some((p, _)) = c.pulls.get_mut(&key).and_then(|d| d.talk.as_mut()) {
+                        p.state = state.into();
+                    }
+                } else if let Some((i, _)) = c.issues.get_mut(&key) {
+                    i.state = state.into();
+                }
+            });
+        }
+        Guess::Draft(draft) => {
+            show_draft(ui, n, draft);
+            PAGES.with(|c| {
+                if let Some((p, _)) = c
+                    .borrow_mut()
+                    .pulls
+                    .get_mut(&key)
+                    .and_then(|d| d.talk.as_mut())
+                {
+                    p.draft = draft;
+                }
+            });
+        }
+    }
+    Some(undo)
+}
+
+/// Puts back what [`apply_guess`] changed.
+fn undo_guess(ui: &MainWindow, u: Undo) {
+    let hub = ui.global::<Hub>();
+    if u.pull {
+        hub.set_pr(u.row);
+        hub.set_pr_posts(u.posts);
+        let mut info = hub.get_pr_info();
+        info.comments = u.comments;
+        hub.set_pr_info(info);
+    } else {
+        hub.set_issue(u.row);
+        hub.set_issue_posts(u.posts);
+    }
+    if let Some((n, draft)) = u.draft {
+        show_draft(ui, n, draft);
+    }
+    PAGES.with(|c| {
+        let mut c = c.borrow_mut();
+        match u.page {
+            Some(p) => c.pulls.insert(u.key.clone(), p),
+            None => c.pulls.remove(&u.key),
+        };
+        match u.issue {
+            Some(i) => c.issues.insert(u.key, i),
+            None => c.issues.remove(&u.key),
+        };
+    });
+}
+
+/// Now as an RFC 3339 UTC timestamp (what the forges send), for optimistic comments.
+fn now_rfc3339() -> String {
+    let t = now();
+    let (days, secs) = (t.div_euclid(86_400), t.rem_euclid(86_400));
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    )
+}
+
+/// Runs a forge write. The button named `pending` shows its progress and every write button is
+/// disabled until the forge answers; `guess` is shown at once. On success shows `ok_msg` and,
+/// if the same item is still on screen, runs `after` on the UI thread; on failure the guess is
+/// rolled back and the comment draft (if `draft`) restored.
 fn write(
     ctx: &Ctx,
+    pending: &'static str,
     ok_msg: &'static str,
+    guess: Guess,
     work: impl FnOnce(&Config, &Target) -> anyhow::Result<()> + Send + 'static,
     after: impl FnOnce(&Ctx) + Send + 'static,
 ) {
-    let Some(t) = target() else { return };
+    let (Some(ui), Some(t)) = (ctx.weak.upgrade(), target()) else {
+        return;
+    };
+    let hub = ui.global::<Hub>();
+    if !hub.get_pending().is_empty() {
+        return;
+    }
+    hub.set_pending(pending.into());
+    hub.set_action_out(Out {
+        text: "".into(),
+        ok: true,
+    });
+    let item = current_item(&ui);
+    let draft = matches!(guess, Guess::Post { .. }).then(|| hub.get_comment_draft());
+    if draft.is_some() {
+        hub.set_comment_draft("".into());
+    }
+    let id = WRITE_ID.fetch_add(1, Ordering::SeqCst);
+    if let Some(u) = item.and_then(|(n, pull)| apply_guess(&ui, &t, n, pull, guess)) {
+        UNDO.with(|x| x.borrow_mut().insert(id, u));
+    }
     let c2 = ctx.clone();
-    bg(
+    let t2 = t.clone();
+    // Checked against a counter that never moves: the button must come back, and the outcome
+    // must be told, even if the user went elsewhere meanwhile.
+    bg_on(
+        &LIST_GEN,
         &ctx.weak,
-        current(),
-        move |cfg| work(cfg, &t),
+        LIST_GEN.load(Ordering::SeqCst),
+        move |cfg| work(cfg, &t2),
         move |ui, r| {
             let hub = ui.global::<Hub>();
+            hub.set_pending("".into());
+            let undo = UNDO.with(|x| x.borrow_mut().remove(&id));
+            let same = target()
+                .is_some_and(|x| x.pid == t.pid && x.owner == t.owner && x.name == t.name)
+                && current_item(ui) == item;
             match r {
                 Ok(()) => {
-                    // The cached page of the item is out of date now: don't show it again.
-                    if let Some(t) = target() {
-                        let (pr, issue) = HS.with(|h| {
-                            let h = h.borrow();
-                            (h.pr, h.issue)
-                        });
-                        PAGES.with(|c| {
-                            let mut c = c.borrow_mut();
-                            c.pulls.remove(&page_key(&t, pr));
-                            c.issues.remove(&page_key(&t, issue));
-                        });
-                    }
-                    hub.set_action_out(Out {
-                        text: ok_msg.into(),
-                        ok: true,
-                    });
                     toast(ui, ok_msg, false);
-                    after(&c2);
+                    if same {
+                        hub.set_action_out(Out {
+                            text: ok_msg.into(),
+                            ok: true,
+                        });
+                        after(&c2);
+                    }
                 }
                 Err(e) => {
+                    if let Some(u) = undo {
+                        undo_guess(ui, u);
+                    }
                     let msg = format!("{e:#}");
-                    hub.set_action_out(Out {
-                        text: msg.clone().into(),
-                        ok: false,
-                    });
+                    if same {
+                        if let Some(d) = draft.filter(|_| hub.get_comment_draft().is_empty()) {
+                            hub.set_comment_draft(d);
+                        }
+                        hub.set_action_out(Out {
+                            text: msg.clone().into(),
+                            ok: false,
+                        });
+                    }
                     toast(ui, msg.lines().next().unwrap_or("failed"), true);
                 }
             }
@@ -2397,6 +2722,49 @@ fn after_write(ui: &MainWindow, n: u64, pull: bool, closed: bool) {
     set_projects(ui);
 }
 
+/// Shows pull request `n` of the open repository as a draft or ready for review: its page (when
+/// on screen), its row in the list and its inbox entry.
+fn show_draft(ui: &MainWindow, n: u64, draft: bool) {
+    let Some(t) = target() else { return };
+    let hub = ui.global::<Hub>();
+    if current_item(ui) == Some((n, true)) {
+        let mut info = hub.get_pr_info();
+        info.draft = draft;
+        hub.set_pr_info(info);
+        let mut pr = hub.get_pr();
+        pr.draft = draft;
+        hub.set_pr(pr);
+    }
+    let rows = hub.get_pulls();
+    if rows
+        .iter()
+        .any(|r| r.number as u64 == n && r.draft != draft)
+    {
+        hub.set_pulls(model(
+            rows.iter()
+                .map(|mut r| {
+                    if r.number as u64 == n {
+                        r.draft = draft;
+                    }
+                    r
+                })
+                .collect(),
+        ));
+    }
+    HS.with(|h| {
+        for (i, pid, _) in h.borrow_mut().inbox.iter_mut() {
+            if i.number == n
+                && i.is_pull
+                && *pid == t.pid
+                && i.owner.eq_ignore_ascii_case(&t.owner)
+                && i.repo.eq_ignore_ascii_case(&t.name)
+            {
+                i.draft = draft;
+            }
+        }
+    });
+}
+
 /// The pull request or issue on screen: (number, is a pull request).
 fn current_item(ui: &MainWindow) -> Option<(u64, bool)> {
     let hub = ui.global::<Hub>();
@@ -2436,11 +2804,14 @@ fn written(ctx: &Ctx, n: u64, pull: bool, closed: bool) {
     }
 }
 
-fn reopen_item(ctx: &Ctx, n: u64, pull: bool) {
+/// Reads item `n` again after a write, keeping the screen (tab, scroll, optimistic edits) until
+/// the forge's answer replaces it.
+fn refresh_item(ctx: &Ctx, n: u64, pull: bool) {
+    let Some(t) = target() else { return };
     if pull {
-        open_pr(ctx, n);
+        fetch_pr(ctx, t, n);
     } else {
-        open_issue(ctx, n);
+        fetch_issue(ctx, t, n);
     }
 }
 
@@ -2825,6 +3196,57 @@ pub fn set_namespaces(ui: &MainWindow, names: &[String]) {
 }
 
 /// Drops cached connections and lists (after a config change or a login).
+/// Takes the open repository off this machine with `grove forget` or `grove delete` (both move it
+/// to the purged directory), then leaves its page.
+fn local_removal(ctx: &Ctx, key: &str, cmd: &'static str, ok_msg: &'static str) {
+    let Some(ui) = ctx.weak.upgrade() else { return };
+    let Some((_, _, name, group)) = parse_key(key) else {
+        return;
+    };
+    let name = dir_name(name);
+    let hub = ui.global::<Hub>();
+    if group.is_empty() {
+        toast(&ui, "This repository belongs to no namespace", true);
+        return;
+    }
+    if !hub.get_pending().is_empty() {
+        return;
+    }
+    hub.set_pending(cmd.into());
+    let c = ctx.clone();
+    let args = vec![cmd.to_string(), format!("{group}/{name}")];
+    crate::run_cli(ctx, &ui, None, args, String::new(), move |ui, ok, text| {
+        ui.global::<Hub>().set_pending("".into());
+        if ok {
+            toast(ui, ok_msg, false);
+            left_repo(&c);
+        } else {
+            toast(ui, &crate::cli_error(&text), true);
+        }
+    });
+}
+
+/// The directory name of the open repository's clone (it may differ from the forge name), else
+/// `name`.
+fn dir_name(name: String) -> String {
+    target()
+        .and_then(|t| t.path)
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or(name)
+}
+
+/// The open repository was deleted or removed: back to a fresh Projects list.
+fn left_repo(ctx: &Ctx) {
+    let Some(ui) = ctx.weak.upgrade() else { return };
+    ui.global::<Hub>().set_delete_open(false);
+    invalidate();
+    HS.with(|h| h.borrow_mut().inbox_at = None);
+    if ui.get_view() == "frepo" {
+        ui.set_view("projects".into());
+    }
+    refresh(ctx, true, false);
+}
+
 pub fn invalidate() {
     conns().lock().unwrap().clear();
     HS.with(|h| h.borrow_mut().projects_at = None);
@@ -2916,19 +3338,45 @@ pub fn wire(ui: &MainWindow, ctx: &Ctx, config_path: Option<PathBuf>) {
         });
     });
     let c = ctx.clone();
-    hub.on_forget_repo(move |k| {
-        let Some(ui) = c.weak.upgrade() else { return };
+    hub.on_forget_repo(move |k| local_removal(&c, &k, "forget", "Removed from this machine"));
+    let c = ctx.clone();
+    hub.on_delete_local(move |k| local_removal(&c, &k, "delete", "Deleted from this machine"));
+    let c = ctx.clone();
+    hub.on_delete_remote(move |k| {
         let Some((_, _, name, group)) = parse_key(&k) else {
             return;
         };
-        crate::run_cli(
+        let local = target().is_some_and(|t| t.path.is_some());
+        let name = dir_name(name);
+        write(
             &c,
-            &ui,
-            None,
-            vec!["forget".into(), format!("{group}/{name}")],
-            String::new(),
-            |ui, ok, text| {
-                toast(ui, text.lines().last().unwrap_or(""), !ok);
+            "delete",
+            "Repository deleted on the forge",
+            Guess::Nothing,
+            |cfg, t| Ok(conn(cfg, &t.pid)?.client.delete_repo(&t.owner, &t.name)?),
+            move |c| {
+                if !local || group.is_empty() {
+                    return left_repo(c);
+                }
+                // Gone on the forge, so `grove delete` accepts it: the clone moves aside.
+                let Some(ui) = c.weak.upgrade() else { return };
+                let c2 = c.clone();
+                ui.global::<Hub>().set_pending("delete".into());
+                let args = vec!["delete".into(), format!("{group}/{name}")];
+                crate::run_cli(c, &ui, None, args, String::new(), move |ui, ok, text| {
+                    ui.global::<Hub>().set_pending("".into());
+                    if !ok {
+                        toast(
+                            ui,
+                            &format!(
+                                "Deleted on the forge; the local copy stays: {}",
+                                crate::cli_error(&text)
+                            ),
+                            true,
+                        );
+                    }
+                    left_repo(&c2);
+                });
             },
         );
     });
@@ -3051,7 +3499,12 @@ pub fn wire(ui: &MainWindow, ctx: &Ctx, config_path: Option<PathBuf>) {
         let body = body.to_string();
         write(
             &c,
+            "comment",
             "Comment posted",
+            Guess::Post {
+                body: body.clone(),
+                review: "",
+            },
             move |cfg, t| {
                 Ok(conn(cfg, &t.pid)?
                     .client
@@ -3059,7 +3512,7 @@ pub fn wire(ui: &MainWindow, ctx: &Ctx, config_path: Option<PathBuf>) {
             },
             move |c| {
                 written(c, n, pull, false);
-                reopen_item(c, n, pull);
+                refresh_item(c, n, pull);
             },
         );
     });
@@ -3069,15 +3522,24 @@ pub fn wire(ui: &MainWindow, ctx: &Ctx, config_path: Option<PathBuf>) {
         let Some((n, true)) = current_item(&ui) else {
             return;
         };
-        let ev = match event.as_str() {
-            "approve" => ReviewEvent::Approve,
-            "request-changes" => ReviewEvent::RequestChanges,
-            _ => ReviewEvent::Comment,
+        let (ev, pending, review) = match event.as_str() {
+            "approve" => (ReviewEvent::Approve, "approve", "APPROVED"),
+            "request-changes" => (
+                ReviewEvent::RequestChanges,
+                "request-changes",
+                "CHANGES_REQUESTED",
+            ),
+            _ => (ReviewEvent::Comment, "review", "COMMENTED"),
         };
         let body = body.to_string();
         write(
             &c,
+            pending,
             "Review submitted",
+            Guess::Post {
+                body: body.clone(),
+                review,
+            },
             move |cfg, t| {
                 Ok(conn(cfg, &t.pid)?
                     .client
@@ -3085,7 +3547,7 @@ pub fn wire(ui: &MainWindow, ctx: &Ctx, config_path: Option<PathBuf>) {
             },
             move |c| {
                 written(c, n, true, false);
-                open_pr(c, n);
+                refresh_item(c, n, true);
             },
         );
     });
@@ -3100,22 +3562,23 @@ pub fn wire(ui: &MainWindow, ctx: &Ctx, config_path: Option<PathBuf>) {
             "rebase" => forge::MergeMethod::Rebase,
             _ => forge::MergeMethod::Merge,
         };
-        ui.set_confirm_text(
-            format!("Merge pull request #{n} ({how})? This changes the base branch on the forge.")
-                .into(),
+        // The merge box already asked ("Confirm merge"): no second dialog.
+        write(
+            &c,
+            "merge",
+            "Pull request merged",
+            Guess::State("merged"),
+            move |cfg, t| Ok(conn(cfg, &t.pid)?.client.merge(&t.owner, &t.name, n, m)?),
+            move |c| {
+                written(c, n, true, true);
+                refresh_item(c, n, true);
+            },
         );
-        let c2 = c.clone();
-        crate::ask_confirm(Box::new(move || {
-            write(
-                &c2,
-                "Pull request merged",
-                move |cfg, t| Ok(conn(cfg, &t.pid)?.client.merge(&t.owner, &t.name, n, m)?),
-                move |c| {
-                    written(c, n, true, true);
-                    open_pr(c, n);
-                },
-            );
-        }));
+    });
+    let c = ctx.clone();
+    hub.on_recheck_merge(move || {
+        let n = HS.with(|h| h.borrow().pr);
+        poll_mergeable(&c, n, current(), 0, 0);
     });
     let c = ctx.clone();
     hub.on_set_state(move |open| {
@@ -3125,7 +3588,9 @@ pub fn wire(ui: &MainWindow, ctx: &Ctx, config_path: Option<PathBuf>) {
         };
         write(
             &c,
+            if open { "reopen" } else { "close" },
             if open { "Reopened" } else { "Closed" },
+            Guess::State(if open { "open" } else { "closed" }),
             move |cfg, t| {
                 Ok(conn(cfg, &t.pid)?
                     .client
@@ -3133,7 +3598,33 @@ pub fn wire(ui: &MainWindow, ctx: &Ctx, config_path: Option<PathBuf>) {
             },
             move |c| {
                 written(c, n, pull, !open);
-                reopen_item(c, n, pull);
+                refresh_item(c, n, pull);
+            },
+        );
+    });
+    let c = ctx.clone();
+    hub.on_set_draft(move |draft| {
+        let Some(ui) = c.weak.upgrade() else { return };
+        let Some((n, true)) = current_item(&ui) else {
+            return;
+        };
+        write(
+            &c,
+            if draft { "to-draft" } else { "ready" },
+            if draft {
+                "Converted to draft"
+            } else {
+                "Marked ready for review"
+            },
+            Guess::Draft(draft),
+            move |cfg, t| {
+                Ok(conn(cfg, &t.pid)?
+                    .client
+                    .set_draft(&t.owner, &t.name, n, draft)?)
+            },
+            move |c| {
+                written(c, n, true, false);
+                refresh_item(c, n, true);
             },
         );
     });
@@ -3149,7 +3640,9 @@ pub fn wire(ui: &MainWindow, ctx: &Ctx, config_path: Option<PathBuf>) {
         let c_out = created.clone();
         write(
             &c,
+            "create-pr",
             "Pull request created",
+            Guess::Nothing,
             move |cfg, t| {
                 let p = conn(cfg, &t.pid)?
                     .client
@@ -3174,7 +3667,9 @@ pub fn wire(ui: &MainWindow, ctx: &Ctx, config_path: Option<PathBuf>) {
         let c_out = created.clone();
         write(
             &c,
+            "create-issue",
             "Issue created",
+            Guess::Nothing,
             move |cfg, t| {
                 let i = conn(cfg, &t.pid)?
                     .client
@@ -3244,6 +3739,25 @@ pub fn wire(ui: &MainWindow, ctx: &Ctx, config_path: Option<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optimistic_timestamps_parse_back_to_now() {
+        let t = epoch(&now_rfc3339()).expect("parses");
+        assert!((now() - t).abs() <= 1);
+        assert_eq!(ago(&now_rfc3339()), "just now");
+    }
+
+    #[test]
+    fn mergeability_is_polled_only_for_open_pulls() {
+        let p = |state: &str, m: Option<bool>| forge::Pull {
+            state: state.into(),
+            mergeable: m,
+            ..Default::default()
+        };
+        assert!(mergeable_pending(&p("open", None)));
+        assert!(!mergeable_pending(&p("open", Some(true))));
+        assert!(!mergeable_pending(&p("merged", None)));
+    }
 
     #[test]
     fn items_closed_from_grove_stay_off_the_inbox() {

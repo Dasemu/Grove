@@ -288,3 +288,127 @@ fn github_inbox_asks_for_all_owners_in_one_search() {
     );
     assert_eq!(v[0].reason, "in acme");
 }
+
+#[test]
+fn github_draft_toggle_uses_graphql_with_the_node_id() {
+    let (url, rx) = mock(vec![
+        (
+            200,
+            JSON,
+            r#"{"number":5,"title":"Add y","state":"open","draft":false,"node_id":"PR_kw5"}"#,
+        ),
+        (
+            200,
+            JSON,
+            r#"{"data":{"convertPullRequestToDraft":{"pullRequest":{"isDraft":true}}}}"#,
+        ),
+        (
+            200,
+            JSON,
+            r#"{"number":5,"title":"Add y","state":"open","draft":true,"node_id":"PR_kw5"}"#,
+        ),
+        (
+            200,
+            JSON,
+            r#"{"errors":[{"message":"Resource not accessible by integration"}]}"#,
+        ),
+    ]);
+    let c = client(ProviderKind::Github, &url);
+    c.set_draft("alice", "widget", 5, true).unwrap();
+    assert!(
+        rx.recv()
+            .unwrap()
+            .starts_with("GET /repos/alice/widget/pulls/5 ")
+    );
+    let req = rx.recv().unwrap();
+    assert!(req.starts_with("POST /graphql "), "{req}");
+    let b = body(&req);
+    assert!(
+        b["query"]
+            .as_str()
+            .unwrap()
+            .contains("convertPullRequestToDraft")
+    );
+    assert_eq!(b["variables"]["id"], "PR_kw5");
+    let e = c.set_draft("alice", "widget", 5, false).unwrap_err();
+    rx.recv().unwrap();
+    let req = rx.recv().unwrap();
+    assert!(
+        body(&req)["query"]
+            .as_str()
+            .unwrap()
+            .contains("markPullRequestReadyForReview")
+    );
+    assert!(e.to_string().contains("not accessible"), "{e}");
+}
+
+#[test]
+fn gitea_draft_toggle_edits_the_wip_title_prefix() {
+    let (url, rx) = mock(vec![
+        (
+            200,
+            JSON,
+            r#"{"number":3,"title":"[wip]  Fix z","state":"open","draft":true}"#,
+        ),
+        (
+            200,
+            JSON,
+            r#"{"number":3,"title":"Fix z","state":"open","draft":false}"#,
+        ),
+        (200, JSON, r#"{"number":3,"title":"Fix z","state":"open"}"#),
+        (
+            200,
+            JSON,
+            r#"{"number":3,"title":"WIP: Fix z","state":"open"}"#,
+        ),
+    ]);
+    let c = client(ProviderKind::Gitea, &url);
+    c.set_draft("acme", "api", 3, false).unwrap();
+    rx.recv().unwrap();
+    let req = rx.recv().unwrap();
+    assert!(
+        req.starts_with("PATCH /api/v1/repos/acme/api/pulls/3 "),
+        "{req}"
+    );
+    assert_eq!(body(&req)["title"], "Fix z");
+    // Without a `draft` field (older Gitea), the WIP prefix alone marks the draft.
+    c.set_draft("acme", "api", 3, true).unwrap();
+    rx.recv().unwrap();
+    assert_eq!(body(&rx.recv().unwrap())["title"], "WIP: Fix z");
+}
+
+#[test]
+fn inbox_items_carry_the_draft_flag() {
+    let (url, _rx) = mock(vec![
+        (
+            200,
+            JSON,
+            r#"[{"number":1,"title":"WIP: a","pull_request":{"merged":false},"repository":{"owner":"o","name":"r"},"user":{"login":"me"}},{"number":2,"title":"b","pull_request":{"draft":true},"repository":{"owner":"o","name":"r"},"user":{"login":"me"}},{"number":3,"title":"WIP: issue","repository":{"owner":"o","name":"r"},"user":{"login":"me"}},{"number":4,"title":"c","pull_request":{"draft":false},"repository":{"owner":"o","name":"r"},"user":{"login":"me"}}]"#,
+        ),
+        (200, JSON, "[]"),
+        (200, JSON, "[]"),
+    ]);
+    let c = client(ProviderKind::Gitea, &url);
+    let v = c.inbox("me", &[]).unwrap();
+    let drafts: Vec<(u64, bool)> = v.iter().map(|i| (i.number, i.draft)).collect();
+    assert_eq!(drafts, vec![(1, true), (2, true), (3, false), (4, false)]);
+}
+
+#[test]
+fn repo_deletion_is_a_delete_of_the_repo_path() {
+    for kind in [ProviderKind::Github, ProviderKind::Gitea] {
+        let (url, rx) = mock(vec![
+            (204, "", ""),
+            (403, JSON, r#"{"message":"no scope"}"#),
+        ]);
+        let c = client(kind, &url);
+        c.delete_repo("acme", "my repo").unwrap();
+        let req = rx.recv().unwrap();
+        assert!(
+            req.starts_with("DELETE ") && req.contains("/repos/acme/my%20repo HTTP/1.1"),
+            "{req}"
+        );
+        let e = c.delete_repo("acme", "x").unwrap_err().to_string();
+        assert!(e.contains("no scope"), "{e}");
+    }
+}

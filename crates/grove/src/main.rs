@@ -118,6 +118,9 @@ enum Cmd {
         /// Start with an empty commit even if the namespace has a template
         #[arg(long)]
         no_template: bool,
+        /// Leave out the default files (`sync.default_files` or the namespace's)
+        #[arg(long)]
+        no_default_files: bool,
         /// Open the new worktree afterwards (with LAUNCHER, or the default one)
         #[arg(long, value_name = "LAUNCHER", num_args = 0..=1, default_missing_value = "")]
         open: Option<String>,
@@ -157,6 +160,12 @@ enum Cmd {
         /// Only add it to the ignore list; leave the files where they are
         #[arg(long)]
         keep_files: bool,
+    },
+    /// Delete a repo that is only on this machine (no remote, or deleted on its forge): it moves
+    /// to `<root>/<sync.purged_dir>/<group>/`. A repo still on its forge is refused; use `forget`.
+    Delete {
+        /// `group/repo`
+        target: String,
     },
     /// Let auto-clone clone a forgotten repo again
     Unforget {
@@ -219,6 +228,9 @@ enum GroupCmd {
         /// Git URL of the template new repos start from
         #[arg(long, value_name = "URL")]
         template: Option<String>,
+        /// Directory whose files every new repo gets in its first commit ("" = none)
+        #[arg(long, value_name = "DIR")]
+        default_files: Option<String>,
         /// Default branch of new repos
         #[arg(long, value_name = "BRANCH")]
         default_branch: Option<String>,
@@ -526,6 +538,54 @@ fn forget(cfg: &Config, target: &str, keep_files: bool) -> Result<()> {
     Ok(())
 }
 
+/// True when `dir` has no `origin`, or its forge confirms the repo is gone (see
+/// `purge::confirmed_gone`): nothing of it exists anywhere but here.
+fn only_here(cfg: &Config, dir: &Path) -> Result<bool> {
+    if Git::new(dir.join(".bare"))
+        .run(&["remote", "get-url", "origin"])
+        .is_err()
+    {
+        return Ok(true);
+    }
+    grove_daemon::purge::confirmed_gone(cfg, dir, "origin", &grove_daemon::visibility::RealForge)
+        .map_err(|e| anyhow::anyhow!("cannot tell whether its forge still has it: {e}"))
+}
+
+/// `grove delete`: moves a repo that exists only on this machine to `<root>/<purged_dir>/<group>/`
+/// (never deleted). Unlike `forget` it needs no synced worktrees (there is nowhere to push) and
+/// leaves the ignore list alone (there is nothing to clone back).
+fn delete(cfg: &Config, target: &str) -> Result<()> {
+    let (g, r) = split_target(cfg, target)?;
+    let dir = cfg.root_path().join(&g).join(&r);
+    if !dir.join(".bare").is_dir() {
+        bail!("{} is not a bare-layout repo", dir.display());
+    }
+    if cfg.sync.purged_dir.is_empty() {
+        bail!(
+            "sync.purged_dir is empty, so there is nowhere to move {}",
+            dir.display()
+        );
+    }
+    if !only_here(cfg, &dir)? {
+        bail!(
+            "{g}/{r} is still on its forge: delete it there first, or use `grove forget {g}/{r}` to remove it from this machine only"
+        );
+    }
+    let dest =
+        grove_daemon::purge::destination(&cfg.root_path(), &cfg.sync.purged_dir, &dir, &stamp())
+            .context("cannot work out where to move the repo")?;
+    if let Some(p) = dest.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    grove_daemon::purge::move_repo(&dir, &dest).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    println!(
+        "moved {} to {} (delete it when you no longer need it)",
+        dir.display(),
+        dest.display()
+    );
+    Ok(())
+}
+
 /// Asks a running daemon to re-read the config; says how to apply it by hand when that fails.
 fn notify_daemon() {
     let socket = grove_daemon::ipc::default_socket_path();
@@ -565,6 +625,7 @@ fn group_cmd(arg: &Option<PathBuf>, action: &GroupCmd) -> Result<()> {
             auto_clone,
             exclude,
             template,
+            default_files,
             default_branch,
             branches,
             replace,
@@ -593,6 +654,7 @@ fn group_cmd(arg: &Option<PathBuf>, action: &GroupCmd) -> Result<()> {
                     auto_clone,
                     exclude: exclude.clone(),
                     template: template.clone(),
+                    default_files: default_files.clone(),
                     default_branch: default_branch.clone(),
                     branches: branches.clone(),
                 },
@@ -836,6 +898,7 @@ fn main() -> Result<()> {
             public,
             template,
             no_template,
+            no_default_files,
             open,
         } => {
             let cfg = load_config(&cli.config)?;
@@ -844,7 +907,8 @@ fn main() -> Result<()> {
                 (None, true) => workflow::TemplateChoice::None,
                 (None, false) => workflow::TemplateChoice::Configured,
             };
-            let wt = workflow::new_repo_with(&cfg, group, name, !public, &choice)?;
+            let wt =
+                workflow::new_repo_with(&cfg, group, name, !public, &choice, !no_default_files)?;
             println!("ready: {}", wt.display());
             if let Some(with) = open {
                 let with = (!with.is_empty()).then_some(with.as_str());
@@ -874,6 +938,7 @@ fn main() -> Result<()> {
         Cmd::Forget { target, keep_files } => {
             forget(&load_config(&cli.config)?, target, *keep_files)
         }
+        Cmd::Delete { target } => delete(&load_config(&cli.config)?, target),
         Cmd::Unforget { target } => {
             let cfg = load_config(&cli.config)?;
             let (g, r) = split_target(&cfg, target)?;

@@ -38,6 +38,21 @@ impl Http {
         }
     }
 
+    /// The base URL requests are made against.
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// The same client (agent and credentials) against another base URL, with its own ETag cache.
+    pub fn rebased(&self, base: &str) -> Self {
+        Http {
+            base: base.trim_end_matches('/').to_string(),
+            auth: self.auth.clone(),
+            agent: self.agent.clone(),
+            etags: Mutex::new(HashMap::new()),
+        }
+    }
+
     /// Any method; the body is sent as JSON (`{}` when `None` for POST/PUT/PATCH). GET answers are
     /// revalidated with their ETag, and a 304 returns the cached body as a 200.
     pub fn raw(&self, method: &str, path: &str, body: Option<&Value>, accept: &str) -> Result<Raw> {

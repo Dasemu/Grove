@@ -19,6 +19,8 @@ export struct RepoCard {
     visibility: string,
     updated: string,
     local: bool,
+    // On this machine only: the forge does not list it (no remote, or deleted there).
+    local-only: bool,
     path: string,
     // Extra badges, comma separated: "archived", "fork", "mirror", "empty".
     flags: string,
@@ -33,6 +35,7 @@ export struct InboxRow {
     number: int,
     title: string,
     is-pull: bool,
+    draft: bool,
     author: string,
     updated: string,
     reason: string,
@@ -44,6 +47,8 @@ export struct ItemRow {
     title: string,
     author: string,
     state: string,
+    // An open pull request that is a draft.
+    draft: bool,
     updated: string,
     meta: string,
     url: string,
@@ -267,6 +272,9 @@ export global Hub {
     in property <int> open-pulls: -1;
     in property <PrInfo> pr-info;
     in-out property <bool> merge-confirm;
+    // The repository page's delete panel is open, and what was typed to confirm a forge delete.
+    in-out property <bool> delete-open;
+    in-out property <string> delete-typed;
     in-out property <int> merge-method;
     in property <[GraphRow]> graph;
     in property <[GraphLabel]> graph-labels;
@@ -315,6 +323,13 @@ export global Hub {
     in-out property <string> new-pr-head;
     in-out property <bool> new-issue-form;
     in property <Out> action-out;
+    // The forge write in flight ("comment", "merge", "close", ...), or empty: its button shows
+    // progress and every write button waits until the forge answers.
+    in property <string> pending;
+    // The comment box's text, kept here so a failed write can put it back.
+    in-out property <string> comment-draft;
+    // Grove is asking the forge again whether the open pull request can be merged.
+    in property <bool> merge-polling;
 
     // ---- local changes ----
     in property <[string]> local-wts;
@@ -338,6 +353,10 @@ export global Hub {
     callback open-url(string);
     callback open-local(string);
     callback forget-repo(string);
+    // Moves a repository that is only on this machine to the purged directory (`grove delete`).
+    callback delete-local(string);
+    // Deletes the repository on its forge, then moves the local copy, if any, aside.
+    callback delete-remote(string);
     callback scan-remote();
     callback tab-changed(string);
     callback branch-changed(string);
@@ -360,6 +379,8 @@ export global Hub {
     callback review(string, string);
     callback merge(string);
     callback set-state(bool);
+    callback set-draft(bool);
+    callback recheck-merge();
     callback create-pr(string, string, string, string);
     callback create-issue(string, string);
     callback local-wt-changed(string);
@@ -716,8 +737,8 @@ component InboxLine inherits Rectangle {
         padding: 6px;
         spacing: 8px;
         Badge {
-            text: i.is-pull ? "PR" : "Issue";
-            key: i.is-pull ? "synced" : "warn";
+            text: i.draft ? "Draft PR" : i.is-pull ? "PR" : "Issue";
+            key: i.draft ? "muted" : i.is-pull ? "synced" : "warn";
         }
 
         VerticalLayout {
@@ -773,20 +794,31 @@ component ItemLine inherits Rectangle {
             alignment: start;
             padding-top: 2px;
             Icon {
-                kind: it.state == "merged" ? "merged" : root.pull ? "pull" : it.state == "open" ? "issue" : "check";
-                tint: it.state == "open" ? Theme.open : it.state == "merged" || !root.pull ? Theme.merged : Theme.closed;
+                kind: it.state == "merged" ? "merged" : root.pull && it.draft && it.state == "open" ? "pull-draft" : root.pull ? "pull" : it.state == "open" ? "issue" : "check";
+                tint: it.draft && it.state == "open" ? Theme.muted : it.state == "open" ? Theme.open : it.state == "merged" || !root.pull ? Theme.merged : Theme.closed;
             }
         }
 
         VerticalLayout {
             horizontal-stretch: 1;
             spacing: 4px;
-            Text {
-                text: it.title;
-                overflow: elide;
-                font-size: 15px;
-                font-weight: 600;
-                color: Theme.fg;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: it.title;
+                    overflow: elide;
+                    font-size: 15px;
+                    font-weight: 600;
+                    color: Theme.fg;
+                }
+
+                if it.draft && it.state == "open": VerticalLayout {
+                    alignment: center;
+                    Badge {
+                        text: "Draft";
+                        key: "muted";
+                    }
+                }
             }
 
             Text {
@@ -1221,48 +1253,49 @@ component Composer inherits HorizontalLayout {
             body := TextEdit {
                 height: 110px;
                 placeholder-text: "Use Markdown to format your comment";
+                text <=> Hub.comment-draft;
             }
 
             HorizontalLayout {
                 spacing: 8px;
                 alignment: end;
                 if root.state == "open": GhButton {
-                    text: root.pull ? "Close pull request" : "Close issue";
+                    text: Hub.pending == "close" ? "Closing…" : root.pull ? "Close pull request" : "Close issue";
                     icon: root.pull ? "x" : "check";
                     kind: "danger";
+                    enabled: Hub.pending == "";
                     clicked => {
                         Hub.set-state(false);
                     }
                 }
                 if root.state == "closed": GhButton {
-                    text: root.pull ? "Reopen pull request" : "Reopen issue";
+                    text: Hub.pending == "reopen" ? "Reopening…" : root.pull ? "Reopen pull request" : "Reopen issue";
+                    enabled: Hub.pending == "";
                     clicked => {
                         Hub.set-state(true);
                     }
                 }
                 if root.pull && root.state == "open": GhButton {
-                    text: "Request changes";
-                    enabled: body.text != "";
+                    text: Hub.pending == "request-changes" ? "Submitting…" : "Request changes";
+                    enabled: body.text != "" && Hub.pending == "";
                     clicked => {
                         Hub.review("request-changes", body.text);
-                        body.text = "";
                     }
                 }
                 if root.pull && root.state == "open": GhButton {
-                    text: "Approve";
+                    text: Hub.pending == "approve" ? "Approving…" : "Approve";
                     icon: "check";
+                    enabled: Hub.pending == "";
                     clicked => {
                         Hub.review("approve", body.text);
-                        body.text = "";
                     }
                 }
                 GhButton {
-                    text: "Comment";
+                    text: Hub.pending == "comment" ? "Commenting…" : "Comment";
                     kind: "primary";
-                    enabled: body.text != "";
+                    enabled: body.text != "" && Hub.pending == "";
                     clicked => {
                         Hub.post-comment(body.text);
-                        body.text = "";
                     }
                 }
             }
@@ -1348,20 +1381,31 @@ component DashRow inherits Rectangle {
             alignment: start;
             padding-top: 3px;
             Icon {
-                kind: i.is-pull ? "pull" : "issue";
-                tint: Theme.open;
+                kind: i.draft ? "pull-draft" : i.is-pull ? "pull" : "issue";
+                tint: i.draft ? Theme.muted : Theme.open;
             }
         }
 
         VerticalLayout {
             horizontal-stretch: 1;
             spacing: 3px;
-            Text {
-                text: i.title;
-                font-size: 15px;
-                font-weight: 600;
-                color: Theme.fg;
-                overflow: elide;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: i.title;
+                    font-size: 15px;
+                    font-weight: 600;
+                    color: Theme.fg;
+                    overflow: elide;
+                }
+
+                if i.draft: VerticalLayout {
+                    alignment: center;
+                    Badge {
+                        text: "Draft";
+                        key: "muted";
+                    }
+                }
             }
 
             Text {
@@ -1862,6 +1906,137 @@ component AboutLine inherits HorizontalLayout {
     }
 }
 
+// What deleting the open repository can mean: a repository only on this machine moves to the
+// purged directory; one on a forge is removed from this machine (forget), or deleted on the forge
+// after its full name is typed.
+component DeletePanel inherits Rectangle {
+    property <string> full: Hub.repo.owner + "/" + Hub.repo.name;
+    background: Theme.surface;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Theme.closed;
+    height: lay.preferred-height;
+    lay := VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+        alignment: start;
+        Text {
+            text: "Delete " + (Hub.repo.owner != "" ? root.full : Hub.repo.name);
+            font-size: 16px;
+            font-weight: 700;
+            color: Theme.fg;
+        }
+
+        if Hub.repo.local-only: VerticalLayout {
+            spacing: 10px;
+            for l in [
+                "This repository is only on this machine.",
+                "Grove moves it, uncommitted work included, to the purged folder of the Grove root.",
+                "Delete it from there when you no longer need it.",
+            ]: Text {
+                text: l;
+                color: Theme.muted;
+                overflow: elide;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                GhButton {
+                    text: Hub.pending == "delete" ? "Deleting…" : "Delete from this machine";
+                    icon: "trash";
+                    kind: "danger";
+                    enabled: Hub.pending == "";
+                    clicked => {
+                        Hub.delete-local(Hub.repo.key);
+                    }
+                }
+                GhButton {
+                    text: "Cancel";
+                    clicked => {
+                        Hub.delete-open = false;
+                    }
+                }
+            }
+        }
+
+        if !Hub.repo.local-only && Hub.repo.local: VerticalLayout {
+            spacing: 8px;
+            Text {
+                text: "Remove from this machine";
+                font-weight: 600;
+                color: Theme.fg;
+            }
+            for l in [
+                "Keeps it on the forge. Every worktree must be committed and pushed.",
+                "The local copy moves to the purged folder, and auto-clone leaves it alone on every machine.",
+            ]: Text {
+                text: l;
+                color: Theme.muted;
+                overflow: elide;
+            }
+            HorizontalLayout {
+                alignment: start;
+                GhButton {
+                    text: Hub.pending == "forget" ? "Removing…" : "Remove from this machine";
+                    icon: "local";
+                    enabled: Hub.pending == "";
+                    clicked => {
+                        Hub.forget-repo(Hub.repo.key);
+                    }
+                }
+            }
+        }
+
+        if !Hub.repo.local-only: VerticalLayout {
+            spacing: 8px;
+            Text {
+                text: "Delete on the forge";
+                font-weight: 600;
+                color: Theme.closed;
+            }
+            Text {
+                text: "Deletes it on the forge with its issues, pull requests and actions. This cannot be undone.";
+                color: Theme.muted;
+                overflow: elide;
+            }
+            if Hub.repo.local: Text {
+                text: "The local copy moves to the purged folder.";
+                color: Theme.muted;
+                overflow: elide;
+            }
+            Text {
+                text: "Type " + root.full + " to confirm.";
+                color: Theme.muted;
+                overflow: elide;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                LineEdit {
+                    width: 280px;
+                    placeholder-text: root.full;
+                    text <=> Hub.delete-typed;
+                }
+                GhButton {
+                    text: Hub.pending == "delete" ? "Deleting…" : "Delete this repository";
+                    icon: "trash";
+                    kind: "danger";
+                    enabled: Hub.pending == "" && Hub.delete-typed == root.full;
+                    clicked => {
+                        Hub.delete-remote(Hub.repo.key);
+                    }
+                }
+                GhButton {
+                    text: "Cancel";
+                    clicked => {
+                        Hub.delete-open = false;
+                    }
+                }
+            }
+        }
+    }
+}
+
 export component RepoView inherits VerticalLayout {
     spacing: 16px;
     alignment: start;
@@ -1949,7 +2124,22 @@ export component RepoView inherits VerticalLayout {
                 }
             }
         }
+        VerticalLayout {
+            alignment: center;
+            GhButton {
+                text: "Delete";
+                icon: "trash";
+                kind: "danger";
+                enabled: Hub.pending == "";
+                clicked => {
+                    Hub.delete-typed = "";
+                    Hub.delete-open = !Hub.delete-open;
+                }
+            }
+        }
     }
+
+    if Hub.delete-open: DeletePanel { }
 
     TabBar {
         for t in [
@@ -2541,9 +2731,9 @@ export component RepoView inherits VerticalLayout {
                         }
 
                         GhButton {
-                            text: "Create pull request";
+                            text: Hub.pending == "create-pr" ? "Creating…" : "Create pull request";
                             kind: "primary";
-                            enabled: title.text != "" && head.current-value != base.current-value;
+                            enabled: title.text != "" && head.current-value != base.current-value && Hub.pending == "";
                             clicked => {
                                 Hub.create-pr(head.current-value, base.current-value, title.text, body.text);
                             }
@@ -2831,8 +3021,19 @@ export component RepoView inherits VerticalLayout {
                                 }
 
                                 Text {
-                                    text: Hub.pr-info.mergeable == "yes" ? "Merging can be performed automatically." : Hub.pr-info.mergeable == "no" ? "It has conflicts, or a branch rule is not met. Resolve them on the forge or locally." : "The forge has not computed this yet. Reopen the pull request in a moment.";
+                                    text: Hub.pr-info.mergeable == "yes" ? "Merging can be performed automatically." : Hub.pr-info.mergeable == "no" ? "It has conflicts, or a branch rule is not met. Resolve them on the forge or locally." : Hub.merge-polling ? "The forge is still working it out. Grove asks again every few seconds." : "The forge has not computed this yet.";
                                     color: Theme.muted;
+                                }
+                            }
+
+                            if Hub.pr-info.mergeable == "unknown" && !Hub.merge-polling: VerticalLayout {
+                                alignment: center;
+                                GhButton {
+                                    text: "Check again";
+                                    compact: true;
+                                    clicked => {
+                                        Hub.recheck-merge();
+                                    }
                                 }
                             }
                         }
@@ -2864,6 +3065,17 @@ export component RepoView inherits VerticalLayout {
                                     color: Theme.muted;
                                 }
                             }
+
+                            VerticalLayout {
+                                alignment: center;
+                                GhButton {
+                                    text: Hub.pending == "ready" || Hub.pending == "to-draft" ? "Saving…" : "Ready for review";
+                                    enabled: Hub.pending == "";
+                                    clicked => {
+                                        Hub.set-draft(false);
+                                    }
+                                }
+                            }
                         }
 
                         // merge action
@@ -2879,9 +3091,9 @@ export component RepoView inherits VerticalLayout {
                                 spacing: 10px;
                                 alignment: start;
                                 if !Hub.merge-confirm: GhButton {
-                                    text: ["Merge pull request", "Squash and merge", "Rebase and merge"][Hub.merge-method];
+                                    text: Hub.pending == "merge" ? "Merging…" : ["Merge pull request", "Squash and merge", "Rebase and merge"][Hub.merge-method];
                                     kind: "primary";
-                                    enabled: !Hub.pr-info.draft && Hub.pr-info.mergeable != "no";
+                                    enabled: !Hub.pr-info.draft && Hub.pr-info.mergeable != "no" && Hub.pending == "";
                                     clicked => {
                                         Hub.merge-confirm = true;
                                     }
@@ -2892,11 +3104,23 @@ export component RepoView inherits VerticalLayout {
                                     current-index <=> Hub.merge-method;
                                 }
                                 if !Hub.merge-confirm: Text {
-                                    text: Hub.pr-info.draft ? "Mark it ready for review on the forge first." : "";
+                                    text: Hub.pr-info.draft ? "Mark it ready for review first." : "";
                                     color: Theme.muted;
                                     vertical-alignment: center;
                                     overflow: elide;
                                     horizontal-stretch: 1;
+                                }
+                                if !Hub.merge-confirm && !Hub.pr-info.draft: Text {
+                                    text: "Still in progress?";
+                                    color: Theme.muted;
+                                    vertical-alignment: center;
+                                }
+                                if !Hub.merge-confirm && !Hub.pr-info.draft: GhButton {
+                                    text: Hub.pending == "ready" || Hub.pending == "to-draft" ? "Saving…" : "Convert to draft";
+                                    enabled: Hub.pending == "";
+                                    clicked => {
+                                        Hub.set-draft(true);
+                                    }
                                 }
                                 if Hub.merge-confirm: Text {
                                     text: ["Merge", "Squash and merge", "Rebase and merge"][Hub.merge-method] + " " + Hub.pr-info.head + " into " + Hub.pr-info.base + "?";
@@ -3104,9 +3328,9 @@ export component RepoView inherits VerticalLayout {
                     }
 
                     GhButton {
-                        text: "Submit new issue";
+                        text: Hub.pending == "create-issue" ? "Submitting…" : "Submit new issue";
                         kind: "primary";
-                        enabled: ititle.text != "";
+                        enabled: ititle.text != "" && Hub.pending == "";
                         clicked => {
                             Hub.create-issue(ititle.text, ibody.text);
                         }

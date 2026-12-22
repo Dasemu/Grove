@@ -24,6 +24,8 @@ pub struct GroupArgs {
     /// Empty keeps the current list.
     pub exclude: Vec<String>,
     pub template: Option<String>,
+    /// `None` keeps the current setting; `""` turns default files off for the namespace.
+    pub default_files: Option<String>,
     pub default_branch: Option<String>,
     pub branches: Vec<String>,
 }
@@ -113,6 +115,9 @@ pub fn add_group(cfg: &mut Config, a: GroupArgs, replace: bool) -> Result<()> {
             .template
             .filter(|t| !t.is_empty())
             .or(old.as_ref().and_then(|o| o.template.clone())),
+        default_files: a
+            .default_files
+            .or(old.as_ref().and_then(|o| o.default_files.clone())),
         default_branch: a
             .default_branch
             .or(old.as_ref().and_then(|o| o.default_branch.clone())),
@@ -227,6 +232,9 @@ pub fn describe_groups(cfg: &Config) -> Vec<String> {
             if let Some(t) = &g.template {
                 s.push_str(&format!("  template: {t}"));
             }
+            if let Some(d) = &g.default_files {
+                s.push_str(&format!("  default files: {d}"));
+            }
             if let Some(b) = &g.default_branch {
                 s.push_str(&format!("  default branch: {b}"));
             }
@@ -287,6 +295,7 @@ mod tests {
             auto_clone: None,
             exclude: vec![],
             template: None,
+            default_files: None,
             default_branch: None,
             branches: vec![],
         }
