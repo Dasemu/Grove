@@ -393,3 +393,22 @@ fn inbox_items_carry_the_draft_flag() {
     let drafts: Vec<(u64, bool)> = v.iter().map(|i| (i.number, i.draft)).collect();
     assert_eq!(drafts, vec![(1, true), (2, true), (3, false), (4, false)]);
 }
+
+#[test]
+fn repo_deletion_is_a_delete_of_the_repo_path() {
+    for kind in [ProviderKind::Github, ProviderKind::Gitea] {
+        let (url, rx) = mock(vec![
+            (204, "", ""),
+            (403, JSON, r#"{"message":"no scope"}"#),
+        ]);
+        let c = client(kind, &url);
+        c.delete_repo("acme", "my repo").unwrap();
+        let req = rx.recv().unwrap();
+        assert!(
+            req.starts_with("DELETE ") && req.contains("/repos/acme/my%20repo HTTP/1.1"),
+            "{req}"
+        );
+        let e = c.delete_repo("acme", "x").unwrap_err().to_string();
+        assert!(e.contains("no scope"), "{e}");
+    }
+}

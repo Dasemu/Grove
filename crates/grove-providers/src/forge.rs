@@ -962,6 +962,13 @@ impl Client {
         Ok(())
     }
 
+    /// Deletes the repository on the forge (`DELETE /repos/{owner}/{repo}`). It cannot be undone.
+    /// GitHub tokens need the `delete_repo` scope; Gitea and Forgejo need the owner or an admin.
+    pub fn delete_repo(&self, owner: &str, repo: &str) -> Result<()> {
+        self.http.ok("DELETE", &Self::rp(owner, repo), None)?;
+        Ok(())
+    }
+
     pub fn comment(&self, owner: &str, repo: &str, n: u64, body: &str) -> Result<()> {
         self.http.ok(
             "POST",
