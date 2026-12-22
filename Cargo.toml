@@ -4,5 +4,5 @@ members = ["crates/grove-core", "crates/grove", "crates/grove-daemon", "crates/g
 
 [workspace.package]
 edition = "2024"
-version = "1.2.4"
+version = "1.3.0"
 license = "MIT"
