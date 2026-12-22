@@ -118,6 +118,9 @@ enum Cmd {
         /// Start with an empty commit even if the namespace has a template
         #[arg(long)]
         no_template: bool,
+        /// Leave out the default files (`sync.default_files` or the namespace's)
+        #[arg(long)]
+        no_default_files: bool,
         /// Open the new worktree afterwards (with LAUNCHER, or the default one)
         #[arg(long, value_name = "LAUNCHER", num_args = 0..=1, default_missing_value = "")]
         open: Option<String>,
@@ -225,6 +228,9 @@ enum GroupCmd {
         /// Git URL of the template new repos start from
         #[arg(long, value_name = "URL")]
         template: Option<String>,
+        /// Directory whose files every new repo gets in its first commit ("" = none)
+        #[arg(long, value_name = "DIR")]
+        default_files: Option<String>,
         /// Default branch of new repos
         #[arg(long, value_name = "BRANCH")]
         default_branch: Option<String>,
@@ -619,6 +625,7 @@ fn group_cmd(arg: &Option<PathBuf>, action: &GroupCmd) -> Result<()> {
             auto_clone,
             exclude,
             template,
+            default_files,
             default_branch,
             branches,
             replace,
@@ -647,6 +654,7 @@ fn group_cmd(arg: &Option<PathBuf>, action: &GroupCmd) -> Result<()> {
                     auto_clone,
                     exclude: exclude.clone(),
                     template: template.clone(),
+                    default_files: default_files.clone(),
                     default_branch: default_branch.clone(),
                     branches: branches.clone(),
                 },
@@ -890,6 +898,7 @@ fn main() -> Result<()> {
             public,
             template,
             no_template,
+            no_default_files,
             open,
         } => {
             let cfg = load_config(&cli.config)?;
@@ -898,7 +907,8 @@ fn main() -> Result<()> {
                 (None, true) => workflow::TemplateChoice::None,
                 (None, false) => workflow::TemplateChoice::Configured,
             };
-            let wt = workflow::new_repo_with(&cfg, group, name, !public, &choice)?;
+            let wt =
+                workflow::new_repo_with(&cfg, group, name, !public, &choice, !no_default_files)?;
             println!("ready: {}", wt.display());
             if let Some(with) = open {
                 let with = (!with.is_empty()).then_some(with.as_str());
