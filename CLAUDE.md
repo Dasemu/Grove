@@ -6,6 +6,7 @@ uncommitted work, via snapshot refs (`refs/sync/<machine>/<branch>`) on a primar
 Rust workspace: `grove-core`, `grove` (CLI), `grove-daemon` (`groved`), `grove-providers` (Gitea/Forgejo/GitHub),
 `grove-gui` (native Slint desktop app with a ksni tray, `docs/phase7.md`). Phases 0-7 are implemented; the real two-PC run passed (`docs/two-pc-run.md`).
 Worktrees merged through a PR on the forge are pruned by the daemon (`docs/prune-merged.md`).
+Projects are deleted from the GUI's repository page or `grove delete` (`docs/delete-projects.md`).
 Namespaces/providers are edited with `grove group|provider` and worktrees opened in editors with `grove open` (`docs/phase8.md`).
 Phase 9 (`docs/phase9.md`): the GUI is a forge client (home inbox, projects, namespaces, repo tabs for code, commits, PRs, issues, actions, local commits) over `grove_providers::forge`; the daemon reloads its config over IPC and auto-clones new remote repos; `grove new` applies per-namespace templates.
 New repos also get local default files (e.g. a `.claude/` folder) in their first commit (`docs/default-files.md`).
@@ -22,7 +23,7 @@ Do not start new work before the previous results are written to `docs/`.
 - Throwaway e2e on a local Forgejo: `spikes/phase4-e2e.sh`
 
 ## Architecture
-See `docs/` (`phase0-spike.md` ... `phase7.md`, `phase8.md`, `phase9.md`, `two-pc-run.md`, `prune-merged.md`, `commit-graph.md`, `gui-forge-pages.md`, `default-files.md`, `DECISIONS.md`). Git is the storage layer; shell out to
+See `docs/` (`phase0-spike.md` ... `phase7.md`, `phase8.md`, `phase9.md`, `two-pc-run.md`, `prune-merged.md`, `commit-graph.md`, `gui-forge-pages.md`, `delete-projects.md`, `default-files.md`, `DECISIONS.md`). Git is the storage layer; shell out to
 system `git`; snapshots use a temp `GIT_INDEX_FILE` + `commit-tree`, never touching the
 user's branch or index.
 
